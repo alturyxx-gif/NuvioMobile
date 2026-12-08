@@ -1,0 +1,94 @@
+package com.nuvio.app.features.player
+
+import android.media.MediaCodecInfo.CodecProfileLevel
+import android.media.MediaFormat
+import androidx.annotation.OptIn
+import androidx.media3.common.Format
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
+import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
+import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
+
+/**
+ * Plays Dolby Vision Profile 7 (UHD Blu-ray: HEVC base layer + enhancement layer) as its
+ * HDR10 base layer on the plain HEVC decoder.
+ *
+ * The bundled ExoPlayer accepts setMapDV7ToHevc but never uses it when picking a decoder, so a
+ * Profile 7 track went to the device's Dolby Vision decoder. Phone DV decoders only handle
+ * Profiles 5 and 8, which left the picture black. HEVC decoders skip the enhancement layer and
+ * RPU NAL units (types 62/63), so the base layer plays as HDR10 (HDR10+ metadata included).
+ *
+ * The fallback applies when [forceHevcFallback] is on (the "DV7 - HEVC Fallback" setting), or
+ * when no Dolby Vision decoder on the device lists Profile 7 support.
+ */
+@OptIn(UnstableApi::class)
+internal class DolbyVisionProfile7VideoRenderer(
+    builder: Builder,
+    private val forceHevcFallback: Boolean,
+) : MediaCodecVideoRenderer(builder) {
+
+    override fun supportsFormat(mediaCodecSelector: MediaCodecSelector, format: Format): Int =
+        super.supportsFormat(selectorFor(mediaCodecSelector, format), format)
+
+    override fun getDecoderInfos(
+        mediaCodecSelector: MediaCodecSelector,
+        format: Format,
+        requiresSecureDecoder: Boolean,
+    ): List<MediaCodecInfo> {
+        val infos = super.getDecoderInfos(selectorFor(mediaCodecSelector, format), format, requiresSecureDecoder)
+        // ExoPlayer ranks the HEVC decoders against the Dolby Vision format, which none of them
+        // claims, so its order says nothing. A software decoder on a 4K remux keeps the video
+        // smooth but starves the CPU, so hardware decoders go first. Stable: keeps the
+        // device's order within each group.
+        return if (isDolbyVisionProfile7(format)) infos.sortedByDescending { it.hardwareAccelerated } else infos
+    }
+
+    override fun getMediaFormat(
+        format: Format,
+        codecMimeType: String,
+        codecMaxValues: CodecMaxValues,
+        codecOperatingRate: Float,
+        deviceNeedsNoPostProcessWorkaround: Boolean,
+        tunnelingAudioSessionId: Int,
+    ): MediaFormat {
+        val mediaFormat = super.getMediaFormat(
+            format,
+            codecMimeType,
+            codecMaxValues,
+            codecOperatingRate,
+            deviceNeedsNoPostProcessWorkaround,
+            tunnelingAudioSessionId,
+        )
+        // ExoPlayer copies the Dolby Vision profile (128) onto the codec; the HEVC decoder needs
+        // the base layer's profile instead.
+        if (isDolbyVisionProfile7(format) && codecMimeType == MimeTypes.VIDEO_H265) {
+            mediaFormat.setInteger(MediaFormat.KEY_PROFILE, CodecProfileLevel.HEVCProfileMain10)
+        }
+        return mediaFormat
+    }
+
+    private fun selectorFor(selector: MediaCodecSelector, format: Format): MediaCodecSelector {
+        if (!isDolbyVisionProfile7(format)) return selector
+        if (!forceHevcFallback && deviceHasProfile7Decoder(selector)) return selector
+        return MediaCodecSelector { mimeType, requiresSecureDecoder, requiresTunnelingDecoder ->
+            val queried = if (mimeType == MimeTypes.VIDEO_DOLBY_VISION) MimeTypes.VIDEO_H265 else mimeType
+            selector.getDecoderInfos(queried, requiresSecureDecoder, requiresTunnelingDecoder)
+        }
+    }
+
+    private fun deviceHasProfile7Decoder(selector: MediaCodecSelector): Boolean =
+        runCatching {
+            selector.getDecoderInfos(MimeTypes.VIDEO_DOLBY_VISION, false, false).any { info ->
+                info.profileLevels.any { it.profile == CodecProfileLevel.DolbyVisionProfileDvheDtb }
+            }
+        }.getOrDefault(false)
+
+    companion object {
+        fun isDolbyVisionProfile7(format: Format): Boolean =
+            format.sampleMimeType == MimeTypes.VIDEO_DOLBY_VISION &&
+                MediaCodecUtil.getCodecProfileAndLevel(format)?.first ==
+                CodecProfileLevel.DolbyVisionProfileDvheDtb
+    }
+}
