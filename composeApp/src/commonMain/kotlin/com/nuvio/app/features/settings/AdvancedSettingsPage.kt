@@ -27,6 +27,13 @@ import com.nuvio.app.features.watchprogress.ContinueWatchingEnrichmentCache
 import com.nuvio.app.features.watchprogress.WatchProgressRepository
 import kotlinx.coroutines.launch
 import nuvio.composeapp.generated.resources.Res
+import nuvio.composeapp.generated.resources.settings_advanced_record_diagnostics
+import nuvio.composeapp.generated.resources.settings_advanced_record_diagnostics_subtitle
+import nuvio.composeapp.generated.resources.settings_advanced_section_troubleshooting
+import nuvio.composeapp.generated.resources.settings_advanced_share_diagnostics
+import nuvio.composeapp.generated.resources.settings_advanced_share_diagnostics_subtitle
+import nuvio.composeapp.generated.resources.settings_advanced_stats_overlay
+import nuvio.composeapp.generated.resources.settings_advanced_stats_overlay_subtitle
 import nuvio.composeapp.generated.resources.action_cancel
 import nuvio.composeapp.generated.resources.settings_advanced_clear_cw_cache
 import nuvio.composeapp.generated.resources.settings_advanced_clear_cw_cache_done
@@ -109,6 +116,9 @@ internal fun LazyListScope.advancedSettingsContent(
                 )
             }
         }
+    }
+    if (com.nuvio.app.features.diagnostics.AppDiagnostics.isSupported) {
+        item { TroubleshootingSettings(isTablet = isTablet) }
     }
     item {
         SettingsSection(
@@ -240,5 +250,41 @@ private fun SentryInfoSection(
             style = MaterialTheme.typography.bodyMedium,
             color = tokens.colors.textMuted,
         )
+    }
+}
+
+@Composable
+private fun TroubleshootingSettings(isTablet: Boolean) {
+    val diagnostics = com.nuvio.app.features.diagnostics.AppDiagnostics
+    val statsOverlay by diagnostics.statsOverlayEnabled.collectAsStateWithLifecycle()
+    val recording by diagnostics.recordingEnabled.collectAsStateWithLifecycle()
+    SettingsSection(
+        title = stringResource(Res.string.settings_advanced_section_troubleshooting),
+        isTablet = isTablet,
+    ) {
+        SettingsGroup(isTablet = isTablet) {
+            SettingsSwitchRow(
+                title = stringResource(Res.string.settings_advanced_stats_overlay),
+                description = stringResource(Res.string.settings_advanced_stats_overlay_subtitle),
+                checked = statsOverlay,
+                isTablet = isTablet,
+                onCheckedChange = diagnostics::setStatsOverlayEnabled,
+            )
+            SettingsGroupDivider(isTablet = isTablet)
+            SettingsSwitchRow(
+                title = stringResource(Res.string.settings_advanced_record_diagnostics),
+                description = stringResource(Res.string.settings_advanced_record_diagnostics_subtitle),
+                checked = recording,
+                isTablet = isTablet,
+                onCheckedChange = diagnostics::setRecordingEnabled,
+            )
+            SettingsGroupDivider(isTablet = isTablet)
+            SettingsNavigationRow(
+                title = stringResource(Res.string.settings_advanced_share_diagnostics),
+                description = stringResource(Res.string.settings_advanced_share_diagnostics_subtitle),
+                isTablet = isTablet,
+                onClick = diagnostics::shareReport,
+            )
+        }
     }
 }

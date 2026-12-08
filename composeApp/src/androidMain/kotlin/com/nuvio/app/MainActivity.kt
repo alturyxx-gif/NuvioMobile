@@ -110,6 +110,7 @@ open class MainActivity : AppCompatActivity() {
         P2pSettingsStorage.initialize(applicationContext)
         P2pStreamingEngine.initialize(applicationContext)
         UsenetPlatform.initialize(applicationContext)
+        com.nuvio.app.features.diagnostics.AppDiagnostics.initialize(this)
         ExternalPlayerPlatform.initialize(applicationContext)
         SubtitleFileCache.initialize(applicationContext)
         ProfileStorage.initialize(applicationContext)

@@ -557,6 +557,13 @@
     <string name="settings_search_placeholder">Search settings...</string>
     <string name="settings_search_results_section">RESULTS</string>
     <string name="settings_advanced_section_startup">STARTUP</string>
+    <string name="settings_advanced_section_troubleshooting">Troubleshooting</string>
+    <string name="settings_advanced_stats_overlay">Playback stats overlay</string>
+    <string name="settings_advanced_stats_overlay_subtitle">Shows the decoder, Dolby Vision / HDR10 / HDR10+ / SDR at each step, dropped frames and CPU use on top of the video.</string>
+    <string name="settings_advanced_record_diagnostics">Record diagnostics</string>
+    <string name="settings_advanced_record_diagnostics_subtitle">Logs UI freezes with what the app was doing, frame times, CPU use per thread, temperature and player state. Leave it on while reproducing a problem, then share the report.</string>
+    <string name="settings_advanced_share_diagnostics">Share diagnostics report</string>
+    <string name="settings_advanced_share_diagnostics_subtitle">Recorded log, app log, device, display and decoder info in one zip.</string>
     <string name="settings_advanced_section_diagnostics">DIAGNOSTICS</string>
     <string name="settings_advanced_section_cache">CACHE</string>
     <string name="settings_advanced_remember_last_profile">Remember Last Profile</string>

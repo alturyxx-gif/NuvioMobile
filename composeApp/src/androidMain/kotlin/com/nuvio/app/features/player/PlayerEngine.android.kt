@@ -97,6 +97,7 @@ import `is`.xyz.mpv.Utils
 import com.nuvio.tv.libass.media.widget.AssSubtitleSurfaceView
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
+import com.nuvio.app.features.diagnostics.DiagnosticsRecorder
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.isActive
@@ -314,6 +315,7 @@ private fun ExoPlayerSurface(
     val nightMode = remember { AtomicReference(playerSettings.nightMode) }
     // The current player's FFmpeg audio renderer, for center mix changes during playback.
     val ffmpegAudioRenderer = remember { AtomicReference<FfmpegAudioRenderer?>(null) }
+    val videoPipelineMonitor = remember { VideoPipelineMonitor() }
     val latestExternalSubtitleMimeType = rememberUpdatedState(selectedExternalSubtitleMimeType)
     var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
     var videoAspectRatio by remember(playerSourceKey) { mutableStateOf(0f) }
@@ -509,6 +511,7 @@ private fun ExoPlayerSurface(
                 playerViewRef?.videoBoundsFraction(latestVideoAspectRatio.value)
             },
             mapDolbyVision7ToHevc = playerSettings.mapDV7ToHevc,
+            videoPipelineMonitor = videoPipelineMonitor.also { it.reset() },
         )
             .setExtensionRendererMode(effectiveDecoderPriority)
             .setEnableDecoderFallback(true)
@@ -1048,6 +1051,16 @@ private fun ExoPlayerSurface(
 
     val latestChapterSourceUrl = rememberUpdatedState(sourceUrl)
     val latestChapterSourceHeaders = rememberUpdatedState(sanitizedSourceHeaders)
+    DisposableEffect(exoPlayer) {
+        val provider: suspend () -> List<PlaybackStatLine> = {
+            exoStatsWithCpu(exoPlayer, videoPipelineMonitor) { playerViewRef?.display }
+        }
+        DiagnosticsRecorder.playbackStatsProvider = provider
+        onDispose {
+            if (DiagnosticsRecorder.playbackStatsProvider === provider) DiagnosticsRecorder.playbackStatsProvider = null
+        }
+    }
+
     LaunchedEffect(exoPlayer) {
         onControllerReady(
             autoSyncCoordinator.wrap(object : PlayerEngineController { // AutoSync hook
@@ -1105,6 +1118,9 @@ private fun ExoPlayerSurface(
 
                 override fun getAudioTracks(): List<AudioTrack> =
                     audioTrackCache.tracks(exoPlayer, context)
+
+                override suspend fun getPlaybackStats(): List<PlaybackStatLine> =
+                    exoStatsWithCpu(exoPlayer, videoPipelineMonitor) { playerViewRef?.display }
 
                 override suspend fun getMediaInfo(): PlayerMediaInfo {
                     val video = exoPlayer.videoFormat
@@ -1897,8 +1913,10 @@ private fun LibmpvPlayerSurface(
             update = { view ->
                 playerViewRef = view
                 view.applyResizeMode(resizeMode)
+                DiagnosticsRecorder.playbackStatsProvider = view::playbackStats
             },
             onRelease = { view ->
+                DiagnosticsRecorder.playbackStatsProvider = null
                 if (playerViewRef === view) playerViewRef = null
                 view.releaseMpv()
             },
@@ -2224,6 +2242,15 @@ private class NuvioLibmpvView(
         }
     }
 
+    suspend fun playbackStats(): List<PlaybackStatLine> {
+        if (released.get()) return emptyList()
+        val display = withContext(Dispatchers.Main) { this@NuvioLibmpvView.display }
+        val lines = withContext(mpvDispatcher) {
+            if (released.get()) emptyList() else runCatching { mpvPlaybackStats(mpv::getPropertyString, display) }.getOrDefault(emptyList())
+        }
+        return lines + listOfNotNull(withContext(Dispatchers.IO) { cpuStatLine() })
+    }
+
     suspend fun mediaInfo(): PlayerMediaInfo {
         if (released.get()) return PlayerMediaInfo()
         return withContext(mpvDispatcher) {
@@ -2338,6 +2365,7 @@ private class NuvioLibmpvView(
             }
 
             override suspend fun getMediaInfo(): PlayerMediaInfo = mediaInfo()
+            override suspend fun getPlaybackStats(): List<PlaybackStatLine> = playbackStats()
 
             override fun setPlaybackSpeed(speed: Float) {
                 executeMpv {
@@ -3417,6 +3445,7 @@ private class SubtitleOffsetRenderersFactory(
     private val presentCues: (List<Cue>) -> List<Cue>,
     private val videoBoundsFractionProvider: () -> RectF?,
     private val mapDolbyVision7ToHevc: Boolean,
+    private val videoPipelineMonitor: VideoPipelineMonitor,
 ) : DefaultRenderersFactory(context) {
     /**
      * Swaps the default video renderer for one that actually applies the DV7 fallback, which
@@ -3457,6 +3486,7 @@ private class SubtitleOffsetRenderersFactory(
                 .setMaxDroppedFramesToNotify(MAX_DROPPED_VIDEO_FRAME_COUNT_TO_NOTIFY)
                 .setMapDV7ToHevc(mapDolbyVision7ToHevc),
             forceHevcFallback = mapDolbyVision7ToHevc,
+            monitor = videoPipelineMonitor,
         )
     }
 
@@ -3823,4 +3853,15 @@ private fun Format.exoBitDepth(): Int? {
         // dvav/dva1 (DV profile 9) is 8-bit AVC — no fallback needed
         else -> null
     }
+}
+
+/** Exo stats (read on the main thread) plus CPU use (read from /proc off it). */
+@androidx.annotation.OptIn(UnstableApi::class)
+private suspend fun exoStatsWithCpu(
+    player: ExoPlayer,
+    monitor: VideoPipelineMonitor,
+    display: () -> android.view.Display?,
+): List<PlaybackStatLine> {
+    val lines = withContext(Dispatchers.Main) { exoPlaybackStats(player, monitor, display()) }
+    return lines + listOfNotNull(withContext(Dispatchers.IO) { cpuStatLine() })
 }

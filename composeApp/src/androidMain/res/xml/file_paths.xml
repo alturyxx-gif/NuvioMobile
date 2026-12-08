@@ -4,6 +4,9 @@
         name="nuvio_updates"
         path="updates/" />
     <cache-path
+        name="nuvio_diagnostics"
+        path="diagnostics/" />
+    <cache-path
         name="nuvio_subtitles"
         path="subtitles/" />
     <files-path

@@ -15,6 +15,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -287,6 +288,18 @@ internal fun PlayerScreenRuntime.RenderPlayerRuntimeUi(
                     },
                 )
             }
+        }
+
+        // Settings → Advanced → Playback stats overlay. Drawn under the controls.
+        val statsOverlayEnabled by com.nuvio.app.features.diagnostics.AppDiagnostics.statsOverlayEnabled
+            .collectAsState()
+        if (statsOverlayEnabled && !isInPip) {
+            PlaybackStatsOverlay(
+                controller = playerController,
+                modifier = Modifier
+                    .align(androidx.compose.ui.Alignment.TopStart)
+                    .padding(start = 28.dp, top = 20.dp),
+            )
         }
 
         AnimatedVisibility(

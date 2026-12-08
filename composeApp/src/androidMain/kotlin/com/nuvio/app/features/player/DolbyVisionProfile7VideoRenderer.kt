@@ -6,7 +6,10 @@ import androidx.annotation.OptIn
 import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.decoder.DecoderInputBuffer
+import androidx.media3.exoplayer.mediacodec.MediaCodecAdapter
 import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
+import com.nuvio.app.features.diagnostics.DiagnosticsRecorder
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
 import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
@@ -27,7 +30,50 @@ import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
 internal class DolbyVisionProfile7VideoRenderer(
     builder: Builder,
     private val forceHevcFallback: Boolean,
+    private val monitor: VideoPipelineMonitor? = null,
 ) : MediaCodecVideoRenderer(builder) {
+
+    override fun onCodecInitialized(
+        name: String,
+        configuration: MediaCodecAdapter.Configuration,
+        initializedTimestampMs: Long,
+        initializationDurationMs: Long,
+    ) {
+        super.onCodecInitialized(name, configuration, initializedTimestampMs, initializationDurationMs)
+        val info = codecInfo
+        monitor?.apply {
+            outputTransfer = null
+            outputStandard = null
+            outputHdrStaticInfo = false
+            decoderName = name
+            decoderHardware = info?.hardwareAccelerated
+            decoderMimeType = info?.codecMimeType
+        }
+        val input = codecInputFormat
+        DiagnosticsRecorder.log(
+            "video decoder $name (${if (info?.hardwareAccelerated == true) "hardware" else "software"}, " +
+                "${info?.codecMimeType}) for ${input?.sampleMimeType} ${input?.codecs} " +
+                "${input?.width}x${input?.height} in ${initializationDurationMs}ms",
+        )
+    }
+
+    override fun onOutputFormatChanged(format: Format, mediaFormat: MediaFormat?) {
+        super.onOutputFormatChanged(format, mediaFormat)
+        val output = mediaFormat ?: return
+        monitor?.apply {
+            if (output.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) outputTransfer = output.getInteger(MediaFormat.KEY_COLOR_TRANSFER)
+            if (output.containsKey(MediaFormat.KEY_COLOR_STANDARD)) outputStandard = output.getInteger(MediaFormat.KEY_COLOR_STANDARD)
+            outputHdrStaticInfo = output.containsKey(MediaFormat.KEY_HDR_STATIC_INFO)
+            if (output.containsKey(MediaFormat.KEY_HDR10_PLUS_INFO)) hdr10Plus = true
+        }
+        DiagnosticsRecorder.log("video decoder output format: $output")
+    }
+
+    override fun handleInputBufferSupplementalData(buffer: DecoderInputBuffer) {
+        // ExoPlayer passes container HDR10+ metadata (MKV BlockAdditional / MP4) to the decoder here.
+        if ((buffer.supplementalData?.remaining() ?: 0) > 0) monitor?.hdr10Plus = true
+        super.handleInputBufferSupplementalData(buffer)
+    }
 
     override fun supportsFormat(mediaCodecSelector: MediaCodecSelector, format: Format): Int =
         super.supportsFormat(selectorFor(mediaCodecSelector, format), format)
