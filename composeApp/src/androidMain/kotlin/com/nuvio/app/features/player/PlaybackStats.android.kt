@@ -158,7 +158,12 @@ private fun sourceHdrName(format: Format, monitor: VideoPipelineMonitor): String
         C.COLOR_TRANSFER_ST2084 -> if (monitor.hdr10Plus) "HDR10+ (PQ + dynamic metadata)" else "HDR10 (PQ)"
         C.COLOR_TRANSFER_HLG -> "HLG"
         C.COLOR_TRANSFER_SDR, C.COLOR_TRANSFER_GAMMA_2_2 -> "SDR"
-        else -> "SDR/unspecified"
+        else -> when (monitor.outputTransfer) {
+            // Not tagged in the container (common in remuxes); the video stream carries it.
+            MediaFormat.COLOR_TRANSFER_ST2084 -> if (monitor.hdr10Plus) "HDR10+ (from the video stream)" else "HDR10 (from the video stream)"
+            MediaFormat.COLOR_TRANSFER_HLG -> "HLG (from the video stream)"
+            else -> "SDR/unspecified"
+        }
     }
     val space = when (format.colorInfo?.colorSpace) {
         C.COLOR_SPACE_BT2020 -> "BT.2020"
@@ -214,7 +219,12 @@ private fun showingLine(
     decodedAsBaseLayer: Boolean,
 ): PlaybackStatLine {
     val types = displayHdrTypes(display)
-    val transfer = format.colorInfo?.colorTransfer
+    // The decoder's output is what reaches the screen; the container's tag can be missing.
+    val transfer = when (monitor.outputTransfer) {
+        MediaFormat.COLOR_TRANSFER_ST2084 -> C.COLOR_TRANSFER_ST2084
+        MediaFormat.COLOR_TRANSFER_HLG -> C.COLOR_TRANSFER_HLG
+        else -> format.colorInfo?.colorTransfer
+    }
     val baseIsHdr = transfer == C.COLOR_TRANSFER_ST2084 || transfer == C.COLOR_TRANSFER_HLG
     // Dolby Vision on a DV decoder is HDR whatever the base layer says; played as its base layer,
     // it is whatever that layer is.
