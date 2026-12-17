@@ -89,6 +89,9 @@ internal expect object PlayerSettingsStorage {
     fun loadAndroidExoChaptersEnabled(): Boolean?
     fun loadChapterTitleEnabled(): Boolean?
     fun saveAndroidLibmpvYuv420pEnabled(enabled: Boolean)
+    // Per device, not synced: whether it helps depends on this device's screen.
+    fun loadAndroidSmoothMotionEnabled(): Boolean?
+    fun saveAndroidSmoothMotionEnabled(enabled: Boolean)
     fun saveAndroidExoChaptersEnabled(enabled: Boolean)
     fun saveChapterTitleEnabled(enabled: Boolean)
     fun loadRememberAudioDelayPerDevice(): Boolean?

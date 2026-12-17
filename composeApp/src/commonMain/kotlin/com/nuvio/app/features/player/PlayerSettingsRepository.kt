@@ -62,6 +62,7 @@ data class PlayerSettingsUiState(
     val androidLibmpvVideoOutput: AndroidLibmpvVideoOutput = AndroidLibmpvVideoOutput.GpuNext,
     val androidLibmpvHardwareDecodingEnabled: Boolean = true,
     val androidLibmpvYuv420pEnabled: Boolean = false,
+    val androidSmoothMotionEnabled: Boolean = false,
     val androidExoChaptersEnabled: Boolean = false,
     val chapterTitleEnabled: Boolean = true,
     val rememberAudioDelayPerDevice: Boolean = true,
@@ -181,6 +182,7 @@ object PlayerSettingsRepository {
     private var androidLibmpvVideoOutput = AndroidLibmpvVideoOutput.GpuNext
     private var androidLibmpvHardwareDecodingEnabled = true
     private var androidLibmpvYuv420pEnabled = false
+    private var androidSmoothMotionEnabled = false
     private var androidExoChaptersEnabled = false
     private var chapterTitleEnabled = true
     private var rememberAudioDelayPerDevice = true
@@ -287,6 +289,7 @@ object PlayerSettingsRepository {
         androidLibmpvVideoOutput = AndroidLibmpvVideoOutput.GpuNext
         androidLibmpvHardwareDecodingEnabled = true
         androidLibmpvYuv420pEnabled = false
+        androidSmoothMotionEnabled = false
         androidExoChaptersEnabled = false
         chapterTitleEnabled = true
         rememberAudioDelayPerDevice = true
@@ -428,6 +431,7 @@ object PlayerSettingsRepository {
             ?: AndroidLibmpvVideoOutput.GpuNext
         androidLibmpvHardwareDecodingEnabled = PlayerSettingsStorage.loadAndroidLibmpvHardwareDecodingEnabled() ?: true
         androidLibmpvYuv420pEnabled = PlayerSettingsStorage.loadAndroidLibmpvYuv420pEnabled() ?: false
+        androidSmoothMotionEnabled = PlayerSettingsStorage.loadAndroidSmoothMotionEnabled() ?: false
         androidExoChaptersEnabled = PlayerSettingsStorage.loadAndroidExoChaptersEnabled() ?: false
         chapterTitleEnabled = PlayerSettingsStorage.loadChapterTitleEnabled() ?: true
         rememberAudioDelayPerDevice = PlayerSettingsStorage.loadRememberAudioDelayPerDevice() ?: true
@@ -833,6 +837,14 @@ object PlayerSettingsRepository {
         androidLibmpvYuv420pEnabled = enabled
         publish()
         PlayerSettingsStorage.saveAndroidLibmpvYuv420pEnabled(enabled)
+    }
+
+    fun setAndroidSmoothMotionEnabled(enabled: Boolean) {
+        ensureLoaded()
+        if (androidSmoothMotionEnabled == enabled) return
+        androidSmoothMotionEnabled = enabled
+        publish()
+        PlayerSettingsStorage.saveAndroidSmoothMotionEnabled(enabled)
     }
 
     fun setAndroidExoChaptersEnabled(enabled: Boolean) {
@@ -1476,6 +1488,7 @@ object PlayerSettingsRepository {
             androidLibmpvVideoOutput = androidLibmpvVideoOutput,
             androidLibmpvHardwareDecodingEnabled = androidLibmpvHardwareDecodingEnabled,
             androidLibmpvYuv420pEnabled = androidLibmpvYuv420pEnabled,
+            androidSmoothMotionEnabled = androidSmoothMotionEnabled,
             androidExoChaptersEnabled = androidExoChaptersEnabled,
             chapterTitleEnabled = chapterTitleEnabled,
             rememberAudioDelayPerDevice = rememberAudioDelayPerDevice,

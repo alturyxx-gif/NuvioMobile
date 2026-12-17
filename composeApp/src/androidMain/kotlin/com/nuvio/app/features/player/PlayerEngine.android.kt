@@ -187,6 +187,7 @@ actual fun PlatformPlayerSurface(
             initialPositionRequestKey = initialPositionRequestKey,
             resizeMode = resizeMode,
             useNativeController = useNativeController,
+            smoothMotionEnabled = playerSettings.androidSmoothMotionEnabled,
             onInitialPositionHandled = onInitialPositionHandled,
             onControllerReady = onControllerReady,
             onSnapshot = onSnapshot,
@@ -210,6 +211,7 @@ actual fun PlatformPlayerSurface(
                 videoOutput = playerSettings.androidLibmpvVideoOutput,
                 hardwareDecodingEnabled = playerSettings.androidLibmpvHardwareDecodingEnabled,
                 yuv420pEnabled = playerSettings.androidLibmpvYuv420pEnabled,
+                smoothMotionEnabled = playerSettings.androidSmoothMotionEnabled,
                 preferredSubtitleLanguage = playerSettings.preferredSubtitleLanguage,
                 onControllerReady = onControllerReady,
                 onSnapshot = onSnapshot,
@@ -248,6 +250,7 @@ private fun ExoPlayerSurface(
     initialPositionRequestKey: String?,
     resizeMode: PlayerResizeMode,
     useNativeController: Boolean,
+    smoothMotionEnabled: Boolean,
     onInitialPositionHandled: (key: String, handled: Boolean) -> Unit,
     onControllerReady: (PlayerEngineController) -> Unit,
     onSnapshot: (PlayerPlaybackSnapshot) -> Unit,
@@ -319,6 +322,13 @@ private fun ExoPlayerSurface(
     val latestExternalSubtitleMimeType = rememberUpdatedState(selectedExternalSubtitleMimeType)
     var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
     var videoAspectRatio by remember(playerSourceKey) { mutableStateOf(0f) }
+    var videoFrameRate by remember(playerSourceKey) { mutableStateOf<Float?>(null) }
+    // Smooth motion: run the screen at a multiple of the video's frame rate.
+    MatchDisplayRate(
+        activity = remember(context) { context.findActivity() },
+        enabled = smoothMotionEnabled,
+        videoFps = videoFrameRate,
+    )
     val latestVideoAspectRatio = rememberUpdatedState(videoAspectRatio)
     var currentSubtitleStyle by remember { mutableStateOf(SubtitleStyleState.DEFAULT) }
     val subtitlePresenter = remember(playerSourceKey) { SubtitleCuePresenter { currentSubtitleStyle } }
@@ -896,6 +906,7 @@ private fun ExoPlayerSurface(
 
             override fun onVideoSizeChanged(videoSize: VideoSize) {
                 latestOnSnapshot.value(exoPlayer.snapshot())
+                exoPlayer.videoFormat?.frameRate?.takeIf { it > 0f }?.let { videoFrameRate = it }
                 if (videoSize.width > 0 && videoSize.height > 0) {
                     videoAspectRatio = videoSize.width.toFloat() / videoSize.height.toFloat()
                 }
@@ -1431,6 +1442,7 @@ private fun LibmpvPlayerSurface(
     videoOutput: AndroidLibmpvVideoOutput,
     hardwareDecodingEnabled: Boolean,
     yuv420pEnabled: Boolean,
+    smoothMotionEnabled: Boolean,
     preferredSubtitleLanguage: String?,
     onControllerReady: (PlayerEngineController) -> Unit,
     onSnapshot: (PlayerPlaybackSnapshot) -> Unit,
@@ -1447,6 +1459,14 @@ private fun LibmpvPlayerSurface(
         sanitizePlaybackHeaders(sourceHeaders)
     }
     var playerViewRef by remember { mutableStateOf<NuvioLibmpvView?>(null) }
+    var videoFrameRate by remember(sourceUrl) { mutableStateOf<Float?>(null) }
+    // Smooth motion: match the screen to the video, then tell mpv the rate it actually runs at.
+    MatchDisplayRate(
+        activity = remember(context) { context.findActivity() },
+        enabled = smoothMotionEnabled,
+        videoFps = videoFrameRate,
+        onRefreshRate = { rate -> playerViewRef?.setDisplayFps(rate) },
+    )
     val autoSyncCoordinator = rememberLibmpvAutoSyncCoordinator( // AutoSync hook
         scope = coroutineScope,
         sourceUrl = sourceUrl,
@@ -1562,6 +1582,9 @@ private fun LibmpvPlayerSurface(
                 if (property == "sub-text" || property == "sid") view.updateStyledSubtitle()
             }
             override fun eventProperty(property: String, value: Double) {
+                if (property == "container-fps" && value > 0.0) {
+                    coroutineScope.launch(Dispatchers.Main.immediate) { videoFrameRate = value.toFloat() }
+                }
                 if (property == "duration" || property == "time-pos" || property == "speed") {
                     dispatchSnapshot()
                 }
@@ -1897,6 +1920,7 @@ private fun LibmpvPlayerSurface(
                     videoOutput = videoOutput,
                     hardwareDecodingEnabled = hardwareDecodingEnabled,
                     yuv420pEnabled = yuv420pEnabled,
+                    smoothMotionEnabled = smoothMotionEnabled,
                 ).apply {
                     layoutParams = android.view.ViewGroup.LayoutParams(MATCH_PARENT, MATCH_PARENT)
                     keepScreenOn = false
@@ -1937,6 +1961,7 @@ private class NuvioLibmpvView(
     videoOutput: AndroidLibmpvVideoOutput,
     private val hardwareDecodingEnabled: Boolean,
     private val yuv420pEnabled: Boolean,
+    private val smoothMotionEnabled: Boolean,
 ) : MpvSurfaceView(context, videoOutput.mpvValue), MpvAudioSyncHost {
     private var currentSourceUrl: String? = null
     private var currentSourceAudioUrl: String? = null
@@ -1967,6 +1992,12 @@ private class NuvioLibmpvView(
     private var appliedAssScale = 1.0
     private var appliedAssBold: Boolean? = null
     private var appliedSubPos: Int? = null
+
+    /** mpv on Android can't read the screen's refresh rate, which display-resample needs. */
+    fun setDisplayFps(rate: Float) {
+        if (!smoothMotionEnabled || rate <= 0f) return
+        executeMpv { mpv.setPropertyString("display-fps-override", "%.3f".format(java.util.Locale.ROOT, rate)) }
+    }
 
     fun updateStyledSubtitle() {
         executeMpv {
@@ -2022,6 +2053,13 @@ private class NuvioLibmpvView(
         if (yuv420pEnabled) {
             mpv.setOptionString("vf", "format=yuv420p")
         }
+        if (smoothMotionEnabled) {
+            // Same as desktop smooth motion: time frames to the screen and blend between them.
+            // display-fps-override is set once the screen's rate is known (setDisplayFps).
+            mpv.setOptionString("video-sync", "display-resample").logIfMpvError("video-sync")
+            mpv.setOptionString("interpolation", "yes").logIfMpvError("interpolation")
+            mpv.setOptionString("tscale", "oversample").logIfMpvError("tscale")
+        }
         mpv.setOptionString("msg-level", "all=warn")
         mpv.setOptionString("user-agent", PlayerPlaybackNetworking.DEFAULT_USER_AGENT)
         // Android has no youtube-dl, so mpv's fallback to it can only fail and bury the real error.
@@ -2051,6 +2089,7 @@ private class NuvioLibmpvView(
             "time-pos" to MPV.mpvFormat.MPV_FORMAT_DOUBLE,
             "demuxer-cache-time" to MPV.mpvFormat.MPV_FORMAT_DOUBLE,
             "speed" to MPV.mpvFormat.MPV_FORMAT_DOUBLE,
+            "container-fps" to MPV.mpvFormat.MPV_FORMAT_DOUBLE,
             "track-list" to MPV.mpvFormat.MPV_FORMAT_NODE,
             "sid" to MPV.mpvFormat.MPV_FORMAT_INT64,
             "sub-text" to MPV.mpvFormat.MPV_FORMAT_STRING,

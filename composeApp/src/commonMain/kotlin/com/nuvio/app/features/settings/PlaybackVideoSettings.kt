@@ -103,6 +103,15 @@ internal fun PlaybackVideoSettings(
                         isTablet = isTablet,
                         onCheckedChange = PlayerSettingsRepository::setTunnelingEnabled,
                     )
+                    SettingsGroupDivider(isTablet = isTablet)
+                    SettingsSwitchRow(
+                        title = stringResource(Res.string.settings_playback_smooth_motion),
+                        description = stringResource(Res.string.settings_playback_smooth_motion_description),
+                        checked = settings.androidSmoothMotionEnabled,
+                        enabled = decoderEnabled,
+                        isTablet = isTablet,
+                        onCheckedChange = PlayerSettingsRepository::setAndroidSmoothMotionEnabled,
+                    )
                 }
             }
         } else {
