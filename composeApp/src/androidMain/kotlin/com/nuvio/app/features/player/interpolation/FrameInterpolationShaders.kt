@@ -60,6 +60,9 @@ uniform vec2 uPrevScale;
 uniform float uHasPrev;
 uniform float uSearch;
 uniform float uLambda;
+uniform float uSubpel;   // 1 on the finest level: refine to 1/4 pixel
+uniform sampler2D uTemporal;  // previous frame pair's finest field (same size as this one)
+uniform float uHasTemporal;   // 1 on the finest level when the previous pair is usable
 out vec4 o;
 vec2 levelSize;
 float cost(vec2 centre, vec2 v) {
@@ -93,12 +96,30 @@ void main() {
     }
     float c0 = cost(centre, vec2(0.0)) + uLambda * length(pred);
     if (c0 < best) { best = c0; bestV = vec2(0.0); }
-    for (int step = 2; step >= 1; step--) {
+    if (uHasTemporal > 0.5) {
+      // Last pair's vectors here and around: motion is steady over time, and on repeating
+      // patterns (bars, fences) several matches look alike; preferring last pair's choice
+      // stops the picture from wobbling between them. A small bonus breaks near-ties.
+      ivec2 ts = textureSize(uTemporal, 0) - 1;
+      for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+          if (dx != 0 && dy != 0) continue;
+          vec2 v = texelFetch(uTemporal, clamp(ivec2(block) + ivec2(dx, dy), ivec2(0), ts), 0).rg;
+          float c = cost(centre, v) + uLambda * length(v - pred) - 0.002;
+          if (c < best) { best = c; bestV = v; }
+        }
+      }
+    }
+    // Refinement around the best: 2 and 1 pixels, then 1/2 and 1/4 on the finest level so
+    // the two frames line up exactly (a 1-pixel misalignment blurs the blend).
+    float steps[4] = float[4](2.0, 1.0, 0.5, 0.25);
+    int nSteps = uSubpel > 0.5 ? 4 : 2;
+    for (int si = 0; si < nSteps; si++) {
       vec2 base = bestV;
       for (int dy = -1; dy <= 1; dy++) {
         for (int dx = -1; dx <= 1; dx++) {
           if (dx == 0 && dy == 0) continue;
-          vec2 v = base + vec2(float(dx), float(dy)) * float(step);
+          vec2 v = base + vec2(float(dx), float(dy)) * steps[si];
           float c = cost(centre, v) + uLambda * length(v - pred);
           if (c < best) { best = c; bestV = v; }
         }
@@ -168,16 +189,59 @@ uniform sampler2D uB;
 uniform sampler2D uField;
 uniform vec2 uVecScale;   // level-0 pixels -> output pixels
 uniform float uGuard;     // 1 = ghost guard on
+uniform float uCubic;     // 1 = Catmull-Rom sampling (sharp), 0 = bilinear
+uniform float uBlendK;    // blend steepness: 1 = linear in time, 2 = lean on the nearer frame
+uniform float uSnap;      // 1 = move pixels by whole pixels only (keeps film grain intact)
 out vec4 o;
 uniform float uT;
+// Catmull-Rom (bicubic) sampling in 9 bilinear fetches. Bilinear sampling between pixels
+// averages neighbours and softens every made frame; this keeps detail.
+vec4 sharpSample(sampler2D tex, vec2 uv, vec2 size) {
+  if (uCubic < 0.5) return texture(tex, uv);
+  vec2 sp = uv * size;
+  vec2 p1 = floor(sp - 0.5) + 0.5;
+  vec2 f = sp - p1;
+  vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+  vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+  vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+  vec2 w3 = f * f * (-0.5 + 0.5 * f);
+  vec2 w12 = w1 + w2;
+  vec2 p0 = (p1 - 1.0) / size;
+  vec2 p3 = (p1 + 2.0) / size;
+  vec2 p12 = (p1 + w2 / w12) / size;
+  vec4 r = texture(tex, vec2(p0.x, p0.y)) * w0.x * w0.y
+         + texture(tex, vec2(p12.x, p0.y)) * w12.x * w0.y
+         + texture(tex, vec2(p3.x, p0.y)) * w3.x * w0.y
+         + texture(tex, vec2(p0.x, p12.y)) * w0.x * w12.y
+         + texture(tex, vec2(p12.x, p12.y)) * w12.x * w12.y
+         + texture(tex, vec2(p3.x, p12.y)) * w3.x * w12.y
+         + texture(tex, vec2(p0.x, p3.y)) * w0.x * w3.y
+         + texture(tex, vec2(p12.x, p3.y)) * w12.x * w3.y
+         + texture(tex, vec2(p3.x, p3.y)) * w3.x * w3.y;
+  return max(r, vec4(0.0));
+}
 void main() {
   vec2 size = vec2(textureSize(uA, 0));
   vec2 fieldUv = gl_FragCoord.xy / uVecScale / 8.0 / vec2(textureSize(uField, 0));
   vec2 v = texture(uField, fieldUv).rg * uVecScale;
   vec2 uv = gl_FragCoord.xy / size;
-  vec4 a = texture(uA, uv - uT * v / size);
-  vec4 b = texture(uB, uv + (1.0 - uT) * v / size);
-  o = mix(a, b, uT);
+  vec4 a;
+  vec4 b;
+  if (uSnap > 0.5) {
+    // Whole-pixel moves copy pixels exactly, grain included; resampling between pixels
+    // smooths grain, and smooth made frames between grainy real ones flicker.
+    ivec2 m = textureSize(uA, 0) - 1;
+    a = texelFetch(uA, clamp(ivec2(floor(gl_FragCoord.xy - uT * v)), ivec2(0), m), 0);
+    b = texelFetch(uB, clamp(ivec2(floor(gl_FragCoord.xy + (1.0 - uT) * v)), ivec2(0), m), 0);
+  } else {
+    a = sharpSample(uA, uv - uT * v / size, size);
+    b = sharpSample(uB, uv + (1.0 - uT) * v / size, size);
+  }
+  // Leaning on the nearer frame keeps made frames as sharp as real ones: frames near a real
+  // frame come from it alone, only frames near the middle mix (mixing two slightly different
+  // images washes out detail, and sharp/soft alternation reads as shimmer).
+  float wB = clamp((uT - 0.5) * uBlendK + 0.5, 0.0, 1.0);
+  o = mix(a, b, wB);
   if (uGuard > 0.5) {
     // Ghost guard: where the two motion-compensated samples disagree, the vector is wrong
     // (fast limbs, things appearing from behind others) and a blend would show two faint

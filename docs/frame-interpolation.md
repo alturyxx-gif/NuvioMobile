@@ -37,6 +37,32 @@ the result looks clearly better on fast action (Inception fight test clip).
 No interpolation: across seeks and stream changes, across gaps longer than 2.5 frame
 intervals, or when the video is already within 1.25x of the target rate.
 
+## Shimmer and blur fix (The Housemaid, 1080p)
+
+Testing on a phone showed shimmering and blur on motion. Measured on three 5-second 1080p
+clips from The Housemaid (gate with iron bars, dark fight, slow table scene) as each made
+frame's sharpness relative to the real frames around it (100% = as sharp; the gap shows up
+as pulsing between sharp real and soft made frames):
+
+| | gate | dark fight | table |
+|---|---|---|---|
+| first APK (blend, bilinear) | 96.7% | 62.8% | 84.7% |
+| + bicubic, 1/4-pixel motion | 98.9% | 69.2% | 89.1% |
+| + nearer frame only, last pair's motion as a candidate | — | 77.9% | 93.6% |
+| + whole-pixel moves (shipped) | 101.5% | 82.7% | 96.5% |
+
+The main cause was film grain: blending two frames averages their independent grain away
+(and resampling between pixels smooths it), so made frames were smoother than real ones and
+the grain flickered at 60 fps, worst in dark grainy scenes. Each made frame now comes from
+the nearer real frame only, moved by whole pixels, which copies grain exactly. Vectors are
+refined to 1/4 pixel at the motion level, and the previous pair's vectors are offered as
+candidates so repeating patterns (bars, fences) don't flip between equally good matches.
+Above 2048 px wide, motion is estimated at quarter size so 4K costs about the same as 1080p.
+
+The playback stats overlay (Advanced settings) shows an Interpolation line: frames made,
+pairs, cuts, outputs skipped for lack of a free buffer, and the time to estimate motion for
+one pair (sampled, includes GPU time).
+
 ## Results (offline, on real film frames)
 
 Tested by dropping a real frame and recreating it from its neighbours (twice the real gap, so

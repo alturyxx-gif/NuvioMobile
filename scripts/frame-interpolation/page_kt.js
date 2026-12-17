@@ -40,7 +40,8 @@ function readRgba8(t) {
   gl.bindFramebuffer(gl.FRAMEBUFFER, fbo); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
   const o = new Uint8Array(t.w * t.h * 4); gl.readPixels(0, 0, t.w, t.h, gl.RGBA, gl.UNSIGNED_BYTE, o); return o;
 }
-window.GUARD = 1;
+// Defaults = what the app ships (FrameInterpolationEffect.kt).
+window.GUARD = 1; window.SUBPEL = 1; window.CUBIC = 0; window.BLENDK = 100; window.TEMPORAL = 1; window.SNAP = 1;
 const LEVELS = 5, BLOCK = 8, SEARCH = 4, LAMBDA = 0.002, CUT_COST = 0.06;
 function pyramid(frame, w, h) {
   const lv = []; let lw = Math.floor((w + 1) / 2), lh = Math.floor((h + 1) / 2);
@@ -50,18 +51,19 @@ function pyramid(frame, w, h) {
   return lv;
 }
 const zeroField = tex(1, 1, 'rgba16f');
-function motion(pa, pb) {
+function motion(pa, pb, temporal) {
   let prev = null;
   const fields = [];
   for (let l = LEVELS - 1; l >= 0; l--) {
     const fw = Math.floor((pa[l].w + BLOCK - 1) / BLOCK), fh = Math.floor((pa[l].h + BLOCK - 1) / BLOCK);
     const raw = tex(fw, fh, 'rgba16f'), med = tex(fw, fh, 'rgba16f');
-    run(KT_MATCH, raw, { uA: pa[l], uB: pb[l], uPrev: prev || zeroField },
-      { uHasPrev: prev ? 1 : 0, uSearch: SEARCH, uLambda: LAMBDA }, { uPrevScale: prev ? [prev.w / fw, prev.h / fh] : [1, 1] });
+    run(KT_MATCH, raw, { uA: pa[l], uB: pb[l], uPrev: prev || zeroField, uTemporal: (l === 0 && temporal) || zeroField },
+      { uHasPrev: prev ? 1 : 0, uSearch: SEARCH, uLambda: LAMBDA, uSubpel: l === 0 ? window.SUBPEL : 0, uHasTemporal: l === 0 && temporal ? window.TEMPORAL : 0 }, { uPrevScale: prev ? [prev.w / fw, prev.h / fh] : [1, 1] });
     run(KT_MEDIAN, med, { uSrc: raw });
     prev = med; fields[l] = med;
   }
   const c = tex(1, 1, 'rgba8'); run(KT_COST, c, { uField: fields[0] });
+  for (let l = 1; l < LEVELS; l++) gl.deleteTexture(fields[l]);
   return { field: fields[0], cost: readRgba8(c)[0] / 255 / 4 };
 }
 async function load(url) {
@@ -72,6 +74,7 @@ async function load(url) {
   for (let y = 0; y < img.height; y++) f.set(d.data.subarray(y * row, (y + 1) * row), (img.height - 1 - y) * row);
   return { w: img.width, h: img.height, data: f };
 }
+function sharp(px, w, h) { let s = 0, n = 0; for (let y = 1; y < h; y++) for (let x = 1; x < w; x++) { const i = (y * w + x) * 4, l = (p) => 0.2126 * px[p] + 0.7152 * px[p + 1] + 0.0722 * px[p + 2]; s += Math.abs(l(i) - l(i - 4)) + Math.abs(l(i) - l(i - w * 4)); n++; } return s / n; }
 function psnr(a, b) { let s = 0, n = 0; for (let i = 0; i < a.length; i += 4) for (let c = 0; c < 3; c++) { const d = a[i + c] - b[i + c]; s += d * d; n++; } return 10 * Math.log10(65025 / (s / n)); }
 function toPng(px, w, h) {
   const c = document.createElement('canvas'); c.width = w; c.height = h; const ctx = c.getContext('2d');
@@ -88,7 +91,7 @@ function interp(A, B, t, forceCut) {
   const out = tex(A.w, A.h, 'rgba8');
   const cut = forceCut === undefined ? m.cost > CUT_COST : forceCut;
   if (cut) run(KT_COPY, out, { uSrc: t < 0.5 ? fa : fb });
-  else run(KT_WARP, out, { uA: fa, uB: fb, uField: m.field }, { uT: t, uGuard: window.GUARD ?? 1 }, { uVecScale: [A.w / pa[0].w, A.h / pa[0].h] });
+  else run(KT_WARP, out, { uA: fa, uB: fb, uField: m.field }, { uT: t, uGuard: window.GUARD ?? 1, uCubic: window.CUBIC, uBlendK: window.BLENDK, uSnap: window.SNAP }, { uVecScale: [A.w / pa[0].w, A.h / pa[0].h] });
   const px = readRgba8(out);
   for (const x of [ta, tb, fa, fb, out, m.field, ...pa, ...pb]) gl.deleteTexture(x);
   return { px, cost: m.cost, cut };
@@ -97,19 +100,35 @@ window.evaluate = async (base, opts) => {
   const [A, M, B] = await Promise.all([1, 2, 3].map(i => load(`${base}_${i}.png`)));
   const t0 = performance.now(); const r = interp(A, B, 0.5); const ms = performance.now() - t0;
   const blend = new Uint8Array(A.data.length); for (let i = 0; i < blend.length; i++) blend[i] = (A.data[i] + B.data[i] + 1) >> 1;
-  const res = { repeat: { psnr: psnr(B.data, M.data) }, blend: { psnr: psnr(blend, M.data) }, mc: { psnr: psnr(r.px, M.data), ms, cost: r.cost, cut: r.cut } };
+  const res = { repeat: { psnr: psnr(B.data, M.data) }, blend: { psnr: psnr(blend, M.data) }, mc: { psnr: psnr(r.px, M.data), ms, cost: r.cost, cut: r.cut, sharp: sharp(r.px, A.w, A.h) / sharp(M.data, A.w, A.h) } };
   if (opts.save) res.png = toPng(r.px, A.w, A.h);
   return res;
 };
-const cache = {};
-window.pairCost = async (ua, ub) => {
-  const A = await load(ua), B = await load(ub);
-  return interp(A, B, 0.5).cost;
-};
+// Clip rendering, as the phone does it: motion once per pair, the previous pair's field
+// offered as a candidate (dropped after a cut).
+let pair = null, prevField = null;
 window.renderFrame = async (ua, ub, t, forceCut) => {
-  for (const u of [ua, ub]) if (!cache[u]) cache[u] = await load(u);
-  for (const k of Object.keys(cache)) if (k !== ua && k !== ub) delete cache[k];
-  const A = cache[ua], B = cache[ub];
-  if (t === 0) return { png: toPng(A.data, A.w, A.h), cut: 0, cost: 0 };
-  const r = interp(A, B, t, forceCut); return { png: toPng(r.px, A.w, A.h), cut: r.cut ? 1 : 0, cost: r.cost };
+  if (t === 0) { const A = await load(ua); return { png: toPng(A.data, A.w, A.h), cut: 0, cost: 0 }; }
+  const key = ua + '|' + ub;
+  if (!pair || pair.key !== key) {
+    if (pair) {
+      if (prevField) gl.deleteTexture(prevField);
+      prevField = pair.cut ? null : pair.field;
+      if (pair.cut) gl.deleteTexture(pair.field);
+      for (const x of [pair.fa, pair.fb, ...pair.pa, ...pair.pb]) gl.deleteTexture(x);
+    }
+    const A = await load(ua), B = await load(ub);
+    const ta = tex(A.w, A.h, 'rgba8', A.data), tb = tex(B.w, B.h, 'rgba8', B.data);
+    const fa = tex(A.w, A.h, 'rgba8'), fb = tex(A.w, A.h, 'rgba8');
+    run(KT_COPY, fa, { uSrc: ta }); run(KT_COPY, fb, { uSrc: tb }); gl.deleteTexture(ta); gl.deleteTexture(tb);
+    const pa = pyramid(fa, A.w, A.h), pb = pyramid(fb, A.w, A.h);
+    const m = motion(pa, pb, prevField);
+    const cut = forceCut === undefined ? m.cost > CUT_COST : forceCut;
+    pair = { key, w: A.w, h: A.h, fa, fb, pa, pb, field: m.field, cost: m.cost, cut };
+  }
+  const out = tex(pair.w, pair.h, 'rgba8');
+  if (pair.cut) run(KT_COPY, out, { uSrc: t < 0.5 ? pair.fa : pair.fb });
+  else run(KT_WARP, out, { uA: pair.fa, uB: pair.fb, uField: pair.field }, { uT: t, uGuard: window.GUARD ?? 1, uCubic: window.CUBIC, uBlendK: window.BLENDK, uSnap: window.SNAP }, { uVecScale: [pair.w / pair.pa[0].w, pair.h / pair.pa[0].h] });
+  const px = readRgba8(out); gl.deleteTexture(out);
+  return { png: toPng(px, pair.w, pair.h), cut: pair.cut ? 1 : 0, cost: pair.cost };
 };

@@ -90,6 +90,10 @@ internal fun exoPlaybackStats(player: ExoPlayer, monitor: VideoPipelineMonitor, 
             warn = counters.droppedBufferCount > 0,
         )
     }
+    if (com.nuvio.app.features.player.interpolation.FrameInterpolationStats.active) {
+        val stats = com.nuvio.app.features.player.interpolation.FrameInterpolationStats
+        lines += PlaybackStatLine("Interpolation", stats.summary(), warn = stats.skipped > 0)
+    }
     val bufferedS = (player.bufferedPosition - player.currentPosition).coerceAtLeast(0L) / 1000f
     lines += PlaybackStatLine("Buffer", "%.1f s ahead".format(bufferedS), warn = bufferedS < 2f && player.isLoading)
     return lines

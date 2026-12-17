@@ -20,6 +20,27 @@ import kotlin.math.roundToLong
 
 private const val TAG = "FrameInterpolation"
 
+/** Live numbers for the playback stats overlay (Settings > Advanced > stats overlay). */
+internal object FrameInterpolationStats {
+    @Volatile var active = false
+    @Volatile var targetFps = 0f
+    @Volatile var pairs = 0L
+    @Volatile var made = 0L
+    @Volatile var cuts = 0L
+    @Volatile var skipped = 0L
+    /** GPU+CPU time to estimate motion for one pair, smoothed, in ms (sampled every 24 pairs). */
+    @Volatile var motionMs = 0f
+    @Volatile var motionSize = ""
+
+    fun reset(target: Float) {
+        active = true; targetFps = target; pairs = 0; made = 0; cuts = 0; skipped = 0; motionMs = 0f; motionSize = ""
+    }
+
+    fun summary(): String =
+        "→ %.0f fps · made %d · pairs %d · cuts %d · skipped %d · motion %.1f ms @ %s"
+            .format(targetFps, made, pairs, cuts, skipped, motionMs, motionSize)
+}
+
 /**
  * Makes in-between frames so 24 fps video plays at [targetFps] (e.g. 60). Motion is estimated
  * once per pair of real frames on the GPU; every output frame is one cheap warp. Real frames
@@ -112,6 +133,8 @@ internal class FrameInterpolationShaderProgram(
     private var lastCutLog = 0L
     /** Running average of recent pairs' matching cost; a sudden jump also means a cut. */
     private var averageCost = 0f
+    /** fields[0] holds the previous pair's motion and can seed this pair's search. */
+    private var temporalValid = false
 
     override fun setInputListener(listener: GlShaderProgram.InputListener) {
         inputListener = listener
@@ -162,8 +185,18 @@ internal class FrameInterpolationShaderProgram(
         // No interpolation when the video is already near the target rate, or across a gap
         // (dropped frames, a stream switch) that is far longer than the usual frame interval.
         if (gapUs <= outIntervalUs * 1.25 || gapUs > frameIntervalUs * 2.5 || gapUs > 200_000) return
+        val timed = FrameInterpolationStats.pairs % 24 == 0L
+        val startNs = if (timed) System.nanoTime() else 0L
         estimateMotion(pa, pb)
-        if (isSceneCut()) return
+        val cut = isSceneCut()  // reads a pixel back, so the timing below includes the GPU work
+        if (timed) {
+            val ms = (System.nanoTime() - startNs) / 1e6f
+            FrameInterpolationStats.motionMs = if (FrameInterpolationStats.motionMs == 0f) ms else FrameInterpolationStats.motionMs * 0.7f + ms * 0.3f
+            FrameInterpolationStats.motionSize = "${pa.levels[0].width}x${pa.levels[0].height}"
+        }
+        FrameInterpolationStats.pairs++
+        temporalValid = !cut
+        if (cut) { FrameInterpolationStats.cuts++; return }
         val vecScale = floatArrayOf(width.toFloat() / pa.levels[0].width, height.toFloat() / pa.levels[0].height)
         var k = ceil((aUs + 1).toDouble() / outIntervalUs).toLong()
         while (true) {
@@ -172,10 +205,15 @@ internal class FrameInterpolationShaderProgram(
             val t = (tUs - aUs).toFloat() / gapUs
             // Frames within a few ms of a real frame would be near-duplicates; skip them.
             if (t > 0.08f && t < 0.92f) {
-                val out = takeOutput() ?: break
+                val out = takeOutput() ?: run { FrameInterpolationStats.skipped++; null } ?: break
+                // Tuned on real film (docs/frame-interpolation.md): each made frame comes from
+                // the nearer real frame moved by whole pixels, so grain and detail match the
+                // real frames and nothing pulses; the ghost guard covers wrong vectors.
                 run(WARP, out, mapOf("uA" to a.texId, "uB" to b.texId, "uField" to fields[0].texId),
-                    floats = mapOf("uT" to t, "uGuard" to 1f), vec2s = mapOf("uVecScale" to vecScale))
+                    floats = mapOf("uT" to t, "uGuard" to 1f, "uCubic" to 0f, "uBlendK" to 100f, "uSnap" to 1f),
+                    vec2s = mapOf("uVecScale" to vecScale))
                 usedOutputs += out
+                FrameInterpolationStats.made++
                 outputListener.onOutputFrameAvailable(out.info, tUs)
             }
             k++
@@ -229,6 +267,7 @@ internal class FrameInterpolationShaderProgram(
     }
 
     private fun forgetPrevious() {
+        temporalValid = false
         hasPrevious = false
         previousTimeUs = Long.MIN_VALUE
         frameIntervalUs = 0L
@@ -236,6 +275,7 @@ internal class FrameInterpolationShaderProgram(
     }
 
     override fun release() {
+        FrameInterpolationStats.active = false
         (freeOutputs + usedOutputs).forEach(Target::delete)
         freeOutputs.clear(); usedOutputs.clear()
         (frames.filterNotNull() + listOfNotNull(costTarget, zeroField)).forEach(Target::delete)
@@ -272,13 +312,16 @@ internal class FrameInterpolationShaderProgram(
             GlUtil.focusFramebufferUsingCurrentContext(it.fboId, 1, 1)
             GlUtil.clearFocusedBuffers()
         }
+        FrameInterpolationStats.reset(targetFps)
         Log.d(TAG, "configured ${w}x$h hdr=$useHdr target=${targetFps}fps levels=${levels.size}")
     }
 
     private fun newPyramid(): Pyramid {
         val levels = ArrayList<Target>()
-        var w = (width + 1) / 2
-        var h = (height + 1) / 2
+        // Motion is estimated at half size, or quarter size above 1080p (4K costs the same as 1080p).
+        val divisor = if (width > 2048) 4 else 2
+        var w = (width + divisor - 1) / divisor
+        var h = (height + divisor - 1) / divisor
         repeat(LEVELS) {
             levels += Target.luma(w, h)
             w = (w + 1) / 2; h = (h + 1) / 2
@@ -299,9 +342,18 @@ internal class FrameInterpolationShaderProgram(
         var prev: Target? = null
         for (l in a.indices.reversed()) {
             val raw = fieldScratch[l]
-            val textures = mutableMapOf("uA" to a[l].texId, "uB" to b[l].texId, "uPrev" to (prev ?: zeroField!!).texId)
+            val finest = l == 0
+            val useTemporal = finest && temporalValid
+            val textures = mutableMapOf(
+                "uA" to a[l].texId, "uB" to b[l].texId, "uPrev" to (prev ?: zeroField!!).texId,
+                // fields[0] is still the previous pair's result here (MEDIAN overwrites it below).
+                "uTemporal" to (if (useTemporal) fields[0] else zeroField!!).texId,
+            )
             run(MATCH, raw, textures,
-                floats = mapOf("uHasPrev" to if (prev != null) 1f else 0f, "uSearch" to SEARCH, "uLambda" to LAMBDA),
+                floats = mapOf(
+                    "uHasPrev" to if (prev != null) 1f else 0f, "uSearch" to SEARCH, "uLambda" to LAMBDA,
+                    "uSubpel" to if (finest) 1f else 0f, "uHasTemporal" to if (useTemporal) 1f else 0f,
+                ),
                 vec2s = mapOf("uPrevScale" to if (prev != null) floatArrayOf(prev.width.toFloat() / raw.width, prev.height.toFloat() / raw.height) else floatArrayOf(1f, 1f)))
             run(MEDIAN, fields[l], mapOf("uSrc" to raw.texId))
             prev = fields[l]
