@@ -67,9 +67,11 @@ function motion(pa, pb, temporal) {
   return { field: fields[0], cost: readRgba8(c)[0] / 255 / 4 };
 }
 async function load(url) {
-  const img = new Image(); img.src = url; await img.decode();
+  // Raw pixel values: no colour management (it shifted every frame by ~9 levels).
+  const blob = await (await fetch(url)).blob();
+  const img = await createImageBitmap(blob, { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
   const c = document.createElement('canvas'); c.width = img.width; c.height = img.height;
-  const ctx = c.getContext('2d'); ctx.drawImage(img, 0, 0); const d = ctx.getImageData(0, 0, img.width, img.height);
+  const ctx = c.getContext('2d', { colorSpace: 'srgb' }); ctx.drawImage(img, 0, 0); const d = ctx.getImageData(0, 0, img.width, img.height);
   const f = new Uint8Array(d.data.length), row = img.width * 4;
   for (let y = 0; y < img.height; y++) f.set(d.data.subarray(y * row, (y + 1) * row), (img.height - 1 - y) * row);
   return { w: img.width, h: img.height, data: f };
@@ -131,4 +133,8 @@ window.renderFrame = async (ua, ub, t, forceCut) => {
   else run(KT_WARP, out, { uA: pair.fa, uB: pair.fb, uField: pair.field }, { uT: t, uGuard: window.GUARD ?? 1, uCubic: window.CUBIC, uBlendK: window.BLENDK, uSnap: window.SNAP }, { uVecScale: [pair.w / pair.pa[0].w, pair.h / pair.pa[0].h] });
   const px = readRgba8(out); gl.deleteTexture(out);
   return { png: toPng(px, pair.w, pair.h), cut: pair.cut ? 1 : 0, cost: pair.cost };
+};
+window.pairCost = async (ua, ub) => {
+  const A = await load(ua), B = await load(ub);
+  return interp(A, B, 0.5).cost;
 };
