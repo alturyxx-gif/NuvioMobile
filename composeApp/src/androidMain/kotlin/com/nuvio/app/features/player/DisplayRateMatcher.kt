@@ -99,3 +99,27 @@ internal fun MatchDisplayRate(
         onDispose { matcher?.restore() }
     }
 }
+
+/**
+ * The frame rate frame interpolation should produce: 60 when the screen has a mode that is a
+ * multiple of 60 at its current resolution (60/120 Hz), otherwise the highest rate up to 60 that
+ * divides the current refresh rate (45 on a 90 Hz-only screen).
+ */
+internal fun interpolationTargetFps(activity: Activity?): Float {
+    if (activity == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return 60f
+    val display = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) activity.display else {
+        @Suppress("DEPRECATION")
+        activity.windowManager.defaultDisplay
+    } ?: return 60f
+    val current = display.mode
+    val rates = display.supportedModes
+        .filter { it.physicalWidth == current.physicalWidth && it.physicalHeight == current.physicalHeight }
+        .map { it.refreshRate }
+    if (rates.any { rate -> val m = rate / 60f; abs(m - m.roundToInt()) < 0.01f && m >= 0.99f }) return 60f
+    val rate = current.refreshRate
+    for (divisor in 1..8) {
+        val fps = rate / divisor
+        if (fps <= 60.5f) return fps
+    }
+    return 60f
+}

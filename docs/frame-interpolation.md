@@ -1,0 +1,86 @@
+# Frame interpolation (ExoPlayer, experimental)
+
+Settings → Playback → Frame interpolation. ExoPlayer only, off by default, per device.
+
+## What it does
+
+24 fps video plays at 60 fps (or the highest rate up to 60 that suits the screen) with
+in-between frames made on the GPU, the way TVs do motion smoothing. Real frames pass through
+unchanged; only the frames between them are new.
+
+It runs as a Media3 `GlEffect` (`FrameInterpolationEffect`) in ExoPlayer's video effects
+pipeline, the same pipeline the libass subtitle effect uses. Subtitles are drawn after it, so
+they appear on every output frame.
+
+## How it works
+
+Per pair of real frames A and B (24 times a second):
+
+1. Copy B, build a 5-level luma pyramid (level 0 = half size, R16F).
+2. Bilateral block matching, coarsest to finest: for each 8x8 block of the frame being made,
+   find the vector v where A(p - v/2) and B(p + v/2) agree best. The coarsest level searches
+   ±4 pixels exhaustively; finer levels try the coarser level's 9 surrounding vectors and zero,
+   then refine by ±2 and ±1 pixels. A small penalty keeps vectors close to their neighbours.
+3. A 3x3 vector median after each level removes outliers.
+4. Scene cut check: the mean matching cost (read back as one RGBA8 pixel). Above 0.06, or
+   three times the shot's recent average, the pair is treated as a cut and not interpolated.
+
+Per output frame at time t between A and B: one warp pass, pixel = mix(A(p − t·v), B(p + (1−t)·v), t)
+with v bilinearly sampled from the block field.
+
+No interpolation: across seeks and stream changes, across gaps longer than 2.5 frame
+intervals, or when the video is already within 1.25x of the target rate.
+
+## Results (offline, on real film frames)
+
+Tested by dropping a real frame and recreating it from its neighbours (twice the real gap, so
+harder than playback). 24 high-motion, cut-free moments picked automatically from Dune Part
+Two, Inception, Breaking Bad and Frieren (960 px wide). PSNR against the real frame:
+
+| | repeat frame | 50/50 blend | interpolated |
+|---|---|---|---|
+| Live action (18) | 20.8 dB | 22.3 dB | **27.9 dB** |
+| All (24) | 20.8 dB | 23.0 dB | 27.7 dB |
+
+Anime drawn on twos scores below a blend because the real middle frame is a held drawing;
+the interpolated frames themselves look clean.
+
+Scene cuts: 16 of 18 synthetic cuts detected by the absolute threshold alone (the two misses
+are dark shots that become a 1-frame dissolve; the jump rule targets those). A real cut in the
+Breaking Bad test clip was detected.
+
+Tried and dropped: per-pixel vector choice at edges (+0.3 dB with an occlusion fallback, +0.0 dB
+without it), the occlusion fallback itself (lower PSNR), larger search, 3 or 4 levels, other
+smoothness penalties.
+
+## Cost estimate (1080p)
+
+Motion estimation ≈ 37 M texture fetches per real frame; each output frame ≈ 6 M. At 24→60
+that is about 2.6 G fetches/s, a small fraction of a recent phone GPU. 4K is four times that
+and untested. Memory: about 8 full-size frames (64 MB at 1080p SDR, 128 MB in HDR).
+
+## Not verified yet
+
+Nothing here has run on a phone: there is no GPU or emulator in the environment it was built
+in. Needs checking on a device:
+
+- Smoothness and frame pacing (do the extra frames arrive in time; any stutter).
+- GPU time per frame and battery/heat.
+- HDR10, HDR10+ and Dolby Vision through the effects pipeline (likely HDR10 or SDR output on
+  some phones).
+- 4K.
+- Seeking, pausing, PiP and subtitle timing.
+
+## Test tools
+
+`scripts/frame-interpolation/` runs the shipped GLSL (parsed from
+`FrameInterpolationShaders.kt`) in headless Chromium WebGL2 with the same texture formats:
+
+```
+node scripts/frame-interpolation/ktshaders.js composeApp/src/androidMain/kotlin/com/nuvio/app/features/player/interpolation/FrameInterpolationShaders.kt scripts/frame-interpolation/shaders_kt.js
+python3 -I scripts/frame-interpolation/pick.py <media dir> <frames dir>     # pick test triplets
+node scripts/frame-interpolation/harness.js <frames dir>                     # score
+node scripts/frame-interpolation/sequence.js <src pngs> <out dir> 23.976 60  # render a clip
+```
+
+Chromium needs `--use-angle=swiftshader --enable-unsafe-swiftshader` (set in the scripts).

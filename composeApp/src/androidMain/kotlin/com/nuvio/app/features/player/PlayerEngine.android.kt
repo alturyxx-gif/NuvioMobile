@@ -190,6 +190,7 @@ actual fun PlatformPlayerSurface(
             resizeMode = resizeMode,
             useNativeController = useNativeController,
             smoothMotionEnabled = playerSettings.androidSmoothMotionEnabled,
+            frameInterpolationEnabled = playerSettings.androidFrameInterpolationEnabled,
             onInitialPositionHandled = onInitialPositionHandled,
             onControllerReady = onControllerReady,
             onSnapshot = onSnapshot,
@@ -258,6 +259,7 @@ private fun ExoPlayerSurface(
     resizeMode: PlayerResizeMode,
     useNativeController: Boolean,
     smoothMotionEnabled: Boolean,
+    frameInterpolationEnabled: Boolean,
     onInitialPositionHandled: (key: String, handled: Boolean) -> Unit,
     onControllerReady: (PlayerEngineController) -> Unit,
     onSnapshot: (PlayerPlaybackSnapshot) -> Unit,
@@ -330,11 +332,16 @@ private fun ExoPlayerSurface(
     var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
     var videoAspectRatio by remember(playerSourceKey) { mutableStateOf(0f) }
     var videoFrameRate by remember(playerSourceKey) { mutableStateOf<Float?>(null) }
-    // Smooth motion: run the screen at a multiple of the video's frame rate.
+    val playerActivity = remember(context) { context.findActivity() }
+    // Frame interpolation makes 24 fps into this rate; fixed per player so the effect is stable.
+    val interpolationTargetFps = remember(playerActivity) { interpolationTargetFps(playerActivity) }
+    val interpolating = frameInterpolationEnabled && (videoFrameRate ?: 24f) < interpolationTargetFps / 1.25f
+    // Smooth motion: run the screen at a multiple of the video's frame rate (or of the
+    // interpolated rate when frame interpolation is making new frames).
     MatchDisplayRate(
-        activity = remember(context) { context.findActivity() },
-        enabled = smoothMotionEnabled,
-        videoFps = videoFrameRate,
+        activity = playerActivity,
+        enabled = smoothMotionEnabled || frameInterpolationEnabled,
+        videoFps = if (interpolating) interpolationTargetFps else videoFrameRate,
     )
     val latestVideoAspectRatio = rememberUpdatedState(videoAspectRatio)
     var currentSubtitleStyle by remember { mutableStateOf(SubtitleStyleState.DEFAULT) }
@@ -491,7 +498,16 @@ private fun ExoPlayerSurface(
         playerSettings.backBufferDurationMs,
         playerSettings.targetBufferSizeMb,
         videoEffectsNeeded,
+        frameInterpolationEnabled,
     ) {
+        // Frame interpolation runs in ExoPlayer's GL effects pipeline (no tunneling there).
+        val interpolationEffects: List<androidx.media3.common.Effect> =
+            if (frameInterpolationEnabled) {
+                listOf(com.nuvio.app.features.player.interpolation.FrameInterpolationEffect(interpolationTargetFps))
+            } else {
+                emptyList()
+            }
+        val tunneling = playerSettings.tunnelingEnabled && !frameInterpolationEnabled
         applyExoPlayerNativeMemory(playerSettings.exoNativeMemoryEnabled)
         // Bluetooth headphones and speakers are stereo: decode audio with FFmpeg and mix surround
         // down to a clean 2.0, so dialogue keeps its level against music and effects.
@@ -543,7 +559,7 @@ private fun ExoPlayerSurface(
         val trackSelector = DefaultTrackSelector(context).apply {
             var parameters = buildUponParameters()
                 .setAllowInvalidateSelectionsOnRendererCapabilitiesChange(true)
-            if (playerSettings.tunnelingEnabled) {
+            if (tunneling) {
                 parameters = parameters.setTunnelingEnabled(true)
             }
             val captioningManager = context.getSystemService(Context.CAPTIONING_SERVICE)
@@ -614,15 +630,21 @@ private fun ExoPlayerSurface(
                 // On first init videoEffectsNeeded is false. When onTracksChanged
                 // detects a selected ASS track, it flips to true which triggers a
                 // player rebuild via the remember key.
-                if (videoEffectsNeeded) {
-                    val effectiveMode = if (playerSettings.tunnelingEnabled) "OVERLAY" else playerSettings.libassRenderMode
+                // Interpolation runs first so subtitles are drawn on every output frame.
+                val assEffects = if (videoEffectsNeeded) {
+                    val effectiveMode = if (tunneling) "OVERLAY" else playerSettings.libassRenderMode
                     if (effectiveMode != "OVERLAY") {
-                        builtPlayer.getAssHandlerCompat()?.let { handler ->
-                            builtPlayer.setVideoEffects(
-                                listOf(com.nuvio.tv.libass.media.effect.AssVideoEffectAsync(handler))
-                            )
-                        }
+                        listOfNotNull(builtPlayer.getAssHandlerCompat()?.let { handler ->
+                            com.nuvio.tv.libass.media.effect.AssVideoEffectAsync(handler)
+                        })
+                    } else {
+                        emptyList()
                     }
+                } else {
+                    emptyList()
+                }
+                if (interpolationEffects.isNotEmpty() || assEffects.isNotEmpty()) {
+                    builtPlayer.setVideoEffects(interpolationEffects + assEffects)
                 }
             }
         } else {
@@ -635,6 +657,9 @@ private fun ExoPlayerSurface(
                 .setRenderersFactory(renderersFactory)
                 .setMediaSourceFactory(AudioDelayMediaSourceFactory(mediaSourceFactory, audioDelayUs::get))
                 .build()
+                .also { builtPlayer ->
+                    if (interpolationEffects.isNotEmpty()) builtPlayer.setVideoEffects(interpolationEffects)
+                }
         }
 
         player.applySubtitleTrackPreferences(
@@ -1463,7 +1488,7 @@ private fun ExoPlayerSurface(
                         player = exoPlayer,
                         enabled = useLibass,
                         renderMode = libassRenderMode,
-                        tunnelingEnabled = playerSettings.tunnelingEnabled,
+                        tunnelingEnabled = playerSettings.tunnelingEnabled && !frameInterpolationEnabled,
                     )
                     if (subtitleStyleGuard.shouldApply(this, currentSubtitleStyle, pipVideoHeightPx)) {
                         applySubtitleStyle(currentSubtitleStyle, pipVideoHeightPx)
@@ -1481,7 +1506,7 @@ private fun ExoPlayerSurface(
                     player = exoPlayer,
                     enabled = useLibass,
                     renderMode = libassRenderMode,
-                    tunnelingEnabled = playerSettings.tunnelingEnabled,
+                    tunnelingEnabled = playerSettings.tunnelingEnabled && !frameInterpolationEnabled,
                 )
                 if (subtitleStyleGuard.shouldApply(playerView, currentSubtitleStyle, pipVideoHeightPx)) {
                     playerView.applySubtitleStyle(currentSubtitleStyle, pipVideoHeightPx)

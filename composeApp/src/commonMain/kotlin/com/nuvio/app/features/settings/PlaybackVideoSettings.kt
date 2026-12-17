@@ -112,6 +112,15 @@ internal fun PlaybackVideoSettings(
                         isTablet = isTablet,
                         onCheckedChange = PlayerSettingsRepository::setAndroidSmoothMotionEnabled,
                     )
+                    SettingsGroupDivider(isTablet = isTablet)
+                    SettingsSwitchRow(
+                        title = stringResource(Res.string.settings_playback_frame_interpolation),
+                        description = stringResource(Res.string.settings_playback_frame_interpolation_description),
+                        checked = settings.androidFrameInterpolationEnabled,
+                        enabled = exoOptionsEnabled,
+                        isTablet = isTablet,
+                        onCheckedChange = PlayerSettingsRepository::setAndroidFrameInterpolationEnabled,
+                    )
                 }
             }
         } else {

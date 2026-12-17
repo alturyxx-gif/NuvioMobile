@@ -61,6 +61,7 @@ actual object PlayerSettingsStorage {
     private const val androidLibmpvHardwareDecodingEnabledKey = "android_libmpv_hardware_decoding_enabled"
     private const val androidLibmpvYuv420pEnabledKey = "android_libmpv_yuv420p_enabled"
     private const val androidSmoothMotionEnabledKey = "android_smooth_motion_enabled"
+    private const val androidFrameInterpolationEnabledKey = "android_frame_interpolation_enabled"
     private const val androidExoChaptersEnabledKey = "android_exo_chapters_enabled"
     private const val chapterTitleEnabledKey = "chapter_title_enabled"
     private const val rememberAudioDelayPerDeviceKey = "remember_audio_delay_per_device"
@@ -730,6 +731,16 @@ actual object PlayerSettingsStorage {
 
     actual fun saveAndroidSmoothMotionEnabled(enabled: Boolean) {
         NSUserDefaults.standardUserDefaults.setBool(enabled, forKey = ProfileScopedKey.of(androidSmoothMotionEnabledKey))
+    }
+
+    actual fun loadAndroidFrameInterpolationEnabled(): Boolean? {
+        val defaults = NSUserDefaults.standardUserDefaults
+        val key = ProfileScopedKey.of(androidFrameInterpolationEnabledKey)
+        return if (defaults.objectForKey(key) != null) defaults.boolForKey(key) else null
+    }
+
+    actual fun saveAndroidFrameInterpolationEnabled(enabled: Boolean) {
+        NSUserDefaults.standardUserDefaults.setBool(enabled, forKey = ProfileScopedKey.of(androidFrameInterpolationEnabledKey))
     }
 
     actual fun saveAndroidExoChaptersEnabled(enabled: Boolean) {

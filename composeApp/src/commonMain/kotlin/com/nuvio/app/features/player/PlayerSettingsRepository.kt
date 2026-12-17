@@ -64,6 +64,7 @@ data class PlayerSettingsUiState(
     val androidLibmpvHardwareDecodingEnabled: Boolean = true,
     val androidLibmpvYuv420pEnabled: Boolean = false,
     val androidSmoothMotionEnabled: Boolean = false,
+    val androidFrameInterpolationEnabled: Boolean = false,
     val androidExoChaptersEnabled: Boolean = false,
     val chapterTitleEnabled: Boolean = true,
     val rememberAudioDelayPerDevice: Boolean = true,
@@ -185,6 +186,7 @@ object PlayerSettingsRepository {
     private var androidLibmpvHardwareDecodingEnabled = true
     private var androidLibmpvYuv420pEnabled = false
     private var androidSmoothMotionEnabled = false
+    private var androidFrameInterpolationEnabled = false
     private var androidExoChaptersEnabled = false
     private var chapterTitleEnabled = true
     private var rememberAudioDelayPerDevice = true
@@ -293,6 +295,7 @@ object PlayerSettingsRepository {
         androidLibmpvHardwareDecodingEnabled = true
         androidLibmpvYuv420pEnabled = false
         androidSmoothMotionEnabled = false
+        androidFrameInterpolationEnabled = false
         androidExoChaptersEnabled = false
         chapterTitleEnabled = true
         rememberAudioDelayPerDevice = true
@@ -440,6 +443,7 @@ object PlayerSettingsRepository {
         androidLibmpvHardwareDecodingEnabled = PlayerSettingsStorage.loadAndroidLibmpvHardwareDecodingEnabled() ?: true
         androidLibmpvYuv420pEnabled = PlayerSettingsStorage.loadAndroidLibmpvYuv420pEnabled() ?: false
         androidSmoothMotionEnabled = PlayerSettingsStorage.loadAndroidSmoothMotionEnabled() ?: false
+        androidFrameInterpolationEnabled = PlayerSettingsStorage.loadAndroidFrameInterpolationEnabled() ?: false
         androidExoChaptersEnabled = PlayerSettingsStorage.loadAndroidExoChaptersEnabled() ?: false
         chapterTitleEnabled = PlayerSettingsStorage.loadChapterTitleEnabled() ?: true
         rememberAudioDelayPerDevice = PlayerSettingsStorage.loadRememberAudioDelayPerDevice() ?: true
@@ -861,6 +865,14 @@ object PlayerSettingsRepository {
         androidSmoothMotionEnabled = enabled
         publish()
         PlayerSettingsStorage.saveAndroidSmoothMotionEnabled(enabled)
+    }
+
+    fun setAndroidFrameInterpolationEnabled(enabled: Boolean) {
+        ensureLoaded()
+        if (androidFrameInterpolationEnabled == enabled) return
+        androidFrameInterpolationEnabled = enabled
+        publish()
+        PlayerSettingsStorage.saveAndroidFrameInterpolationEnabled(enabled)
     }
 
     fun setAndroidExoChaptersEnabled(enabled: Boolean) {
@@ -1506,6 +1518,7 @@ object PlayerSettingsRepository {
             androidLibmpvHardwareDecodingEnabled = androidLibmpvHardwareDecodingEnabled,
             androidLibmpvYuv420pEnabled = androidLibmpvYuv420pEnabled,
             androidSmoothMotionEnabled = androidSmoothMotionEnabled,
+            androidFrameInterpolationEnabled = androidFrameInterpolationEnabled,
             androidExoChaptersEnabled = androidExoChaptersEnabled,
             chapterTitleEnabled = chapterTitleEnabled,
             rememberAudioDelayPerDevice = rememberAudioDelayPerDevice,

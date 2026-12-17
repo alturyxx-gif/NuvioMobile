@@ -94,6 +94,8 @@ internal expect object PlayerSettingsStorage {
     // Per device, not synced: whether it helps depends on this device's screen.
     fun loadAndroidSmoothMotionEnabled(): Boolean?
     fun saveAndroidSmoothMotionEnabled(enabled: Boolean)
+    fun loadAndroidFrameInterpolationEnabled(): Boolean?
+    fun saveAndroidFrameInterpolationEnabled(enabled: Boolean)
     fun saveAndroidExoChaptersEnabled(enabled: Boolean)
     fun saveChapterTitleEnabled(enabled: Boolean)
     fun loadRememberAudioDelayPerDevice(): Boolean?

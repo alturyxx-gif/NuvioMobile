@@ -1239,6 +1239,8 @@
     <string name="settings_playback_libmpv_yuv420p">libmpv YUV420P Compatibility</string>
     <string name="settings_playback_libmpv_yuv420p_description">Force YUV420P output for devices with renderer or color issues.</string>
     <string name="settings_playback_smooth_motion">Smooth motion</string>
+    <string name="settings_playback_frame_interpolation">Frame interpolation (experimental)</string>
+    <string name="settings_playback_frame_interpolation_description">ExoPlayer only. Makes in-between frames on the GPU so 24 fps plays at 60 fps. Turns off tunneled playback, may show HDR and Dolby Vision as HDR10 or SDR, and uses more battery.</string>
     <string name="settings_playback_smooth_motion_description">Removes 24 fps judder. ExoPlayer switches the screen to a refresh rate that fits the video; libmpv times frames to the screen and blends them. Uses a little more battery.</string>
     <string name="settings_playback_section_next_episode">NEXT EPISODE</string>
     <string name="settings_playback_section_player">PLAYER</string>
