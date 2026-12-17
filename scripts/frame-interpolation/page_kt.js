@@ -1,0 +1,110 @@
+// Same pass graph as FrameInterpolationShaderProgram.kt, with the same texture formats
+// (R16F luma, RGBA16F fields, RGBA8 frames, cost read back from one RGBA8 pixel).
+/* global KT_VERTEX, KT_COPY, KT_LUMA, KT_DOWN, KT_MATCH, KT_MEDIAN, KT_COST, KT_WARP */
+const gl = document.createElement('canvas').getContext('webgl2', { preserveDrawingBuffer: true });
+gl.getExtension('EXT_color_buffer_float');
+const tri = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, tri);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+const progs = {};
+function prog(fs) {
+  if (progs[fs]) return progs[fs];
+  const mk = (t, s) => { const sh = gl.createShader(t); gl.shaderSource(sh, s); gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(sh)); return sh; };
+  const p = gl.createProgram(); gl.attachShader(p, mk(gl.VERTEX_SHADER, KT_VERTEX)); gl.attachShader(p, mk(gl.FRAGMENT_SHADER, fs));
+  gl.bindAttribLocation(p, 0, 'aPos'); gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  return (progs[fs] = p);
+}
+function tex(w, h, kind, data = null) {
+  const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+  if (kind === 'rgba8') gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, data);
+  else if (kind === 'r16f') gl.texImage2D(gl.TEXTURE_2D, 0, gl.R16F, w, h, 0, gl.RED, gl.HALF_FLOAT, null);
+  else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, w, h, 0, gl.RGBA, gl.HALF_FLOAT, null);
+  for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
+  t.w = w; t.h = h; return t;
+}
+const fbo = gl.createFramebuffer();
+function run(fs, dst, texs, f = {}, v2 = {}) {
+  const p = prog(fs); gl.useProgram(p);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, dst, 0);
+  gl.viewport(0, 0, dst.w, dst.h);
+  let u = 0;
+  for (const [k, t] of Object.entries(texs)) { gl.activeTexture(gl.TEXTURE0 + u); gl.bindTexture(gl.TEXTURE_2D, t); gl.uniform1i(gl.getUniformLocation(p, k), u++); }
+  for (const [k, x] of Object.entries(f)) gl.uniform1f(gl.getUniformLocation(p, k), x);
+  for (const [k, x] of Object.entries(v2)) gl.uniform2f(gl.getUniformLocation(p, k), x[0], x[1]);
+  gl.bindBuffer(gl.ARRAY_BUFFER, tri); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+function readRgba8(t) {
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+  const o = new Uint8Array(t.w * t.h * 4); gl.readPixels(0, 0, t.w, t.h, gl.RGBA, gl.UNSIGNED_BYTE, o); return o;
+}
+const LEVELS = 5, BLOCK = 8, SEARCH = 4, LAMBDA = 0.002, CUT_COST = 0.06;
+function pyramid(frame, w, h) {
+  const lv = []; let lw = Math.floor((w + 1) / 2), lh = Math.floor((h + 1) / 2);
+  for (let i = 0; i < LEVELS; i++) { lv.push(tex(lw, lh, 'r16f')); lw = Math.floor((lw + 1) / 2); lh = Math.floor((lh + 1) / 2); }
+  run(KT_LUMA, lv[0], { uSrc: frame }, {}, { uDstSize: [lv[0].w, lv[0].h] });
+  for (let i = 1; i < LEVELS; i++) run(KT_DOWN, lv[i], { uSrc: lv[i - 1] });
+  return lv;
+}
+const zeroField = tex(1, 1, 'rgba16f');
+function motion(pa, pb) {
+  let prev = null;
+  const fields = [];
+  for (let l = LEVELS - 1; l >= 0; l--) {
+    const fw = Math.floor((pa[l].w + BLOCK - 1) / BLOCK), fh = Math.floor((pa[l].h + BLOCK - 1) / BLOCK);
+    const raw = tex(fw, fh, 'rgba16f'), med = tex(fw, fh, 'rgba16f');
+    run(KT_MATCH, raw, { uA: pa[l], uB: pb[l], uPrev: prev || zeroField },
+      { uHasPrev: prev ? 1 : 0, uSearch: SEARCH, uLambda: LAMBDA }, { uPrevScale: prev ? [prev.w / fw, prev.h / fh] : [1, 1] });
+    run(KT_MEDIAN, med, { uSrc: raw });
+    prev = med; fields[l] = med;
+  }
+  const c = tex(1, 1, 'rgba8'); run(KT_COST, c, { uField: fields[0] });
+  return { field: fields[0], cost: readRgba8(c)[0] / 255 / 4 };
+}
+async function load(url) {
+  const img = new Image(); img.src = url; await img.decode();
+  const c = document.createElement('canvas'); c.width = img.width; c.height = img.height;
+  const ctx = c.getContext('2d'); ctx.drawImage(img, 0, 0); const d = ctx.getImageData(0, 0, img.width, img.height);
+  const f = new Uint8Array(d.data.length), row = img.width * 4;
+  for (let y = 0; y < img.height; y++) f.set(d.data.subarray(y * row, (y + 1) * row), (img.height - 1 - y) * row);
+  return { w: img.width, h: img.height, data: f };
+}
+function psnr(a, b) { let s = 0, n = 0; for (let i = 0; i < a.length; i += 4) for (let c = 0; c < 3; c++) { const d = a[i + c] - b[i + c]; s += d * d; n++; } return 10 * Math.log10(65025 / (s / n)); }
+function toPng(px, w, h) {
+  const c = document.createElement('canvas'); c.width = w; c.height = h; const ctx = c.getContext('2d');
+  const id = ctx.createImageData(w, h), row = w * 4;
+  for (let y = 0; y < h; y++) id.data.set(px.subarray(y * row, (y + 1) * row), (h - 1 - y) * row);
+  ctx.putImageData(id, 0, 0); return c.toDataURL('image/png');
+}
+function interp(A, B, t) {
+  const ta = tex(A.w, A.h, 'rgba8', A.data), tb = tex(B.w, B.h, 'rgba8', B.data);
+  const fa = tex(A.w, A.h, 'rgba8'), fb = tex(A.w, A.h, 'rgba8');
+  run(KT_COPY, fa, { uSrc: ta }); run(KT_COPY, fb, { uSrc: tb });
+  const pa = pyramid(fa, A.w, A.h), pb = pyramid(fb, A.w, A.h);
+  const m = motion(pa, pb);
+  const out = tex(A.w, A.h, 'rgba8');
+  const cut = m.cost > CUT_COST;
+  if (cut) run(KT_COPY, out, { uSrc: t < 0.5 ? fa : fb });
+  else run(KT_WARP, out, { uA: fa, uB: fb, uField: m.field }, { uT: t }, { uVecScale: [A.w / pa[0].w, A.h / pa[0].h] });
+  const px = readRgba8(out);
+  for (const x of [ta, tb, fa, fb, out, m.field, ...pa, ...pb]) gl.deleteTexture(x);
+  return { px, cost: m.cost, cut };
+}
+window.evaluate = async (base, opts) => {
+  const [A, M, B] = await Promise.all([1, 2, 3].map(i => load(`${base}_${i}.png`)));
+  const t0 = performance.now(); const r = interp(A, B, 0.5); const ms = performance.now() - t0;
+  const blend = new Uint8Array(A.data.length); for (let i = 0; i < blend.length; i++) blend[i] = (A.data[i] + B.data[i] + 1) >> 1;
+  const res = { repeat: { psnr: psnr(B.data, M.data) }, blend: { psnr: psnr(blend, M.data) }, mc: { psnr: psnr(r.px, M.data), ms, cost: r.cost, cut: r.cut } };
+  if (opts.save) res.png = toPng(r.px, A.w, A.h);
+  return res;
+};
+const cache = {};
+window.renderFrame = async (ua, ub, t) => {
+  for (const u of [ua, ub]) if (!cache[u]) cache[u] = await load(u);
+  for (const k of Object.keys(cache)) if (k !== ua && k !== ub) delete cache[k];
+  const A = cache[ua], B = cache[ub];
+  if (t === 0) return { png: toPng(A.data, A.w, A.h), cut: 0, cost: 0 };
+  const r = interp(A, B, t); return { png: toPng(r.px, A.w, A.h), cut: r.cut ? 1 : 0, cost: r.cost };
+};

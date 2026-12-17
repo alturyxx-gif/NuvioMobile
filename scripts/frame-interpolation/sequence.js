@@ -1,0 +1,24 @@
+// Usage: node sequence.js <srcDir with 0001.png...> <outDir> <srcFps> <outFps>
+const { chromium } = require('playwright');
+const fs = require('fs'); const path = require('path');
+(async () => {
+  const [src, out, srcFps, outFps] = [path.resolve(process.argv[2]), path.resolve(process.argv[3]), +process.argv[4], +process.argv[5]];
+  fs.mkdirSync(out, { recursive: true });
+  const files = fs.readdirSync(src).filter(f => f.endsWith('.png')).sort();
+  const browser = await chromium.launch({ args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist', '--allow-file-access-from-files'] });
+  const page = await browser.newPage();
+  page.on('pageerror', e => console.error('pageerror:', e.message));
+  await page.goto('file://' + path.join(__dirname, (process.env.PAGE || 'page_kt') + '.html'));
+  const total = Math.floor((files.length - 1) * outFps / srcFps);
+  let cuts = 0;
+  for (let n = 0; n <= total; n++) {
+    const pos = n * srcFps / outFps; const i = Math.floor(pos + 1e-6); const t = Math.max(0, pos - i);
+    const j = Math.min(i + 1, files.length - 1);
+    const r = await page.evaluate(([a, b, tt]) => window.renderFrame(a, b, tt, {}),
+      ['file://' + path.join(src, files[i]), 'file://' + path.join(src, files[j]), t < 1e-4 ? 0 : t]);
+    if (r.cut) { cuts++; console.log(`cut between ${files[i]} and ${files[j]} cost ${r.cost.toFixed(3)}`); }
+    fs.writeFileSync(path.join(out, String(n).padStart(5, '0') + '.png'), Buffer.from(r.png.split(',')[1], 'base64'));
+  }
+  console.log(`rendered ${total + 1} frames, ${cuts} cut frames`);
+  await browser.close();
+})();
