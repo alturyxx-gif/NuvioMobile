@@ -167,6 +167,7 @@ uniform sampler2D uA;
 uniform sampler2D uB;
 uniform sampler2D uField;
 uniform vec2 uVecScale;   // level-0 pixels -> output pixels
+uniform float uGuard;     // 1 = ghost guard on
 out vec4 o;
 uniform float uT;
 void main() {
@@ -174,6 +175,22 @@ void main() {
   vec2 fieldUv = gl_FragCoord.xy / uVecScale / 8.0 / vec2(textureSize(uField, 0));
   vec2 v = texture(uField, fieldUv).rg * uVecScale;
   vec2 uv = gl_FragCoord.xy / size;
-  o = mix(texture(uA, uv - uT * v / size), texture(uB, uv + (1.0 - uT) * v / size), uT);
+  vec4 a = texture(uA, uv - uT * v / size);
+  vec4 b = texture(uB, uv + (1.0 - uT) * v / size);
+  o = mix(a, b, uT);
+  if (uGuard > 0.5) {
+    // Ghost guard: where the two motion-compensated samples disagree, the vector is wrong
+    // (fast limbs, things appearing from behind others) and a blend would show two faint
+    // copies. Take the nearer real frame's pixel instead: a little local judder, no smear.
+    // Judged over a 3x3 neighbourhood so single noisy pixels don't flicker.
+    float e = 0.0;
+    for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) {
+      vec2 d = vec2(float(dx), float(dy)) * 2.0 / size;
+      e += dot(abs(texture(uA, uv + d - uT * v / size).rgb - texture(uB, uv + d + (1.0 - uT) * v / size).rgb), vec3(0.3333));
+    }
+    float w = smoothstep(0.06, 0.16, e / 9.0);
+    vec4 near = uT < 0.5 ? texture(uA, uv) : texture(uB, uv);
+    o = mix(o, near, w);
+  }
 }"""
 }

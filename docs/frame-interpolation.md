@@ -28,6 +28,12 @@ Per pair of real frames A and B (24 times a second):
 Per output frame at time t between A and B: one warp pass, pixel = mix(A(p − t·v), B(p + (1−t)·v), t)
 with v bilinearly sampled from the block field.
 
+Ghost guard: where the two motion-compensated samples disagree over a 3x3 neighbourhood (mean
+difference 0.06 → 0.16), the vector is wrong (fast limbs, occlusion) and a blend would show two
+see-through copies. Those pixels take the nearer real frame instead: a little local judder, no
+smear. It costs 1.2 dB of PSNR (27.9 → 26.7 on live action) because PSNR rewards soft blends, but
+the result looks clearly better on fast action (Inception fight test clip).
+
 No interpolation: across seeks and stream changes, across gaps longer than 2.5 frame
 intervals, or when the video is already within 1.25x of the target rate.
 
@@ -45,9 +51,10 @@ Two, Inception, Breaking Bad and Frieren (960 px wide). PSNR against the real fr
 Anime drawn on twos scores below a blend because the real middle frame is a held drawing;
 the interpolated frames themselves look clean.
 
-Scene cuts: 16 of 18 synthetic cuts detected by the absolute threshold alone (the two misses
-are dark shots that become a 1-frame dissolve; the jump rule targets those). A real cut in the
-Breaking Bad test clip was detected.
+Scene cuts: 16 of 18 synthetic cuts detected by the absolute threshold alone. On four
+4-second test clips (Dune, Inception x2, Breaking Bad) the absolute threshold plus the jump rule
+caught all 8 real cuts (cost ≥ 0.028) with no false cuts (real motion ≤ 0.017). Without the
+jump rule 6 of them were blended, which looks like heavy smearing.
 
 Tried and dropped: per-pixel vector choice at edges (+0.3 dB with an occlusion fallback, +0.0 dB
 without it), the occlusion fallback itself (lower PSNR), larger search, 3 or 4 levels, other

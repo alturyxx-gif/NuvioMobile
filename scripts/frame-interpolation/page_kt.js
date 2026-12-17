@@ -40,6 +40,7 @@ function readRgba8(t) {
   gl.bindFramebuffer(gl.FRAMEBUFFER, fbo); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
   const o = new Uint8Array(t.w * t.h * 4); gl.readPixels(0, 0, t.w, t.h, gl.RGBA, gl.UNSIGNED_BYTE, o); return o;
 }
+window.GUARD = 1;
 const LEVELS = 5, BLOCK = 8, SEARCH = 4, LAMBDA = 0.002, CUT_COST = 0.06;
 function pyramid(frame, w, h) {
   const lv = []; let lw = Math.floor((w + 1) / 2), lh = Math.floor((h + 1) / 2);
@@ -78,16 +79,16 @@ function toPng(px, w, h) {
   for (let y = 0; y < h; y++) id.data.set(px.subarray(y * row, (y + 1) * row), (h - 1 - y) * row);
   ctx.putImageData(id, 0, 0); return c.toDataURL('image/png');
 }
-function interp(A, B, t) {
+function interp(A, B, t, forceCut) {
   const ta = tex(A.w, A.h, 'rgba8', A.data), tb = tex(B.w, B.h, 'rgba8', B.data);
   const fa = tex(A.w, A.h, 'rgba8'), fb = tex(A.w, A.h, 'rgba8');
   run(KT_COPY, fa, { uSrc: ta }); run(KT_COPY, fb, { uSrc: tb });
   const pa = pyramid(fa, A.w, A.h), pb = pyramid(fb, A.w, A.h);
   const m = motion(pa, pb);
   const out = tex(A.w, A.h, 'rgba8');
-  const cut = m.cost > CUT_COST;
+  const cut = forceCut === undefined ? m.cost > CUT_COST : forceCut;
   if (cut) run(KT_COPY, out, { uSrc: t < 0.5 ? fa : fb });
-  else run(KT_WARP, out, { uA: fa, uB: fb, uField: m.field }, { uT: t }, { uVecScale: [A.w / pa[0].w, A.h / pa[0].h] });
+  else run(KT_WARP, out, { uA: fa, uB: fb, uField: m.field }, { uT: t, uGuard: window.GUARD ?? 1 }, { uVecScale: [A.w / pa[0].w, A.h / pa[0].h] });
   const px = readRgba8(out);
   for (const x of [ta, tb, fa, fb, out, m.field, ...pa, ...pb]) gl.deleteTexture(x);
   return { px, cost: m.cost, cut };
@@ -101,10 +102,14 @@ window.evaluate = async (base, opts) => {
   return res;
 };
 const cache = {};
-window.renderFrame = async (ua, ub, t) => {
+window.pairCost = async (ua, ub) => {
+  const A = await load(ua), B = await load(ub);
+  return interp(A, B, 0.5).cost;
+};
+window.renderFrame = async (ua, ub, t, forceCut) => {
   for (const u of [ua, ub]) if (!cache[u]) cache[u] = await load(u);
   for (const k of Object.keys(cache)) if (k !== ua && k !== ub) delete cache[k];
   const A = cache[ua], B = cache[ub];
   if (t === 0) return { png: toPng(A.data, A.w, A.h), cut: 0, cost: 0 };
-  const r = interp(A, B, t); return { png: toPng(r.px, A.w, A.h), cut: r.cut ? 1 : 0, cost: r.cost };
+  const r = interp(A, B, t, forceCut); return { png: toPng(r.px, A.w, A.h), cut: r.cut ? 1 : 0, cost: r.cost };
 };

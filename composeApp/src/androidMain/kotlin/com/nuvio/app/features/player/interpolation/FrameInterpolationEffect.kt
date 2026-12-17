@@ -174,7 +174,7 @@ internal class FrameInterpolationShaderProgram(
             if (t > 0.08f && t < 0.92f) {
                 val out = takeOutput() ?: break
                 run(WARP, out, mapOf("uA" to a.texId, "uB" to b.texId, "uField" to fields[0].texId),
-                    floats = mapOf("uT" to t), vec2s = mapOf("uVecScale" to vecScale))
+                    floats = mapOf("uT" to t, "uGuard" to 1f), vec2s = mapOf("uVecScale" to vecScale))
                 usedOutputs += out
                 outputListener.onOutputFrameAvailable(out.info, tUs)
             }
