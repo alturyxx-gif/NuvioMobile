@@ -1,6 +1,7 @@
 package com.nuvio.app.features.usenet
 
 import android.content.Context
+import com.nuvio.app.features.debrid.DebridSettingsRepository
 import com.nuvio.app.features.streams.AddonStreamGroup
 import com.nuvio.app.features.streams.StreamBadgeSettingsRepository
 import com.nuvio.app.features.streams.StreamItem
@@ -41,18 +42,23 @@ internal actual object UsenetPlatform {
     private val service by lazy {
         BuiltInUsenetService(client, unplayable = unplayable, labels = ::localizedLabels, stats = sourceStats,
             catalog = AppUsenetCatalogSource,
-            sizeBadges = { withContext(Dispatchers.Main) { StreamBadgeSettingsRepository.showFileSizeBadgesSnapshot() } })
+            sizeBadges = { withContext(Dispatchers.Main) { StreamBadgeSettingsRepository.showFileSizeBadgesSnapshot() } },
+            streamTemplates = { withContext(Dispatchers.Main) { DebridSettingsRepository.snapshot() } })
     }
-    private val sidecar by lazy { UsenetSidecar(appContext, { UsenetRepository.engineSettings() }, unplayable, sourceStats) }
+    private val sidecar by lazy {
+        UsenetSidecar(AndroidUsenetEngineHost(appContext), { UsenetRepository.engineSettings() }, unplayable, sourceStats)
+    }
 
     fun initialize(context: Context) {
         appContext = context.applicationContext
-        UsenetStartupReports.initialize(appContext)
+        UsenetStartupReports.initialize(SharedUsenetPreferences(appContext, UsenetStartupReports.PREFERENCES))
     }
 
     private val ready: Boolean get() = ::appContext.isInitialized
 
     actual val isSupported: Boolean = true
+
+    actual val providerToolsSupported: Boolean = true
 
     // The statistics learn the providers' server URLs, so engine reports, which name servers by URL, count for them.
     actual fun loadSources(profileId: Int): UsenetSourceConfiguration =
