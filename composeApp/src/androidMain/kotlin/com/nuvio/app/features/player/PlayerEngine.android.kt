@@ -1471,8 +1471,15 @@ private fun ExoPlayerSurface(
                     layoutParams = android.view.ViewGroup.LayoutParams(MATCH_PARENT, MATCH_PARENT)
                     player = exoPlayer
                     keepScreenOn = exoPlayer.shouldKeepPlayerScreenOn()
-                    this.resizeMode = resizeMode.toExoResizeMode()
+                    this.resizeMode = resizeMode.toExoResizeModeFor(frameInterpolationEnabled)
                     setShutterBackgroundColor(android.graphics.Color.BLACK)
+                    // Frame interpolation applies the zoom mode itself and needs the player's shape.
+                    addOnLayoutChangeListener { view, _, _, _, _, _, _, _, _ ->
+                        if (view.height > 0) {
+                            com.nuvio.app.features.player.interpolation.InterpolationViewport.aspect =
+                                view.width.toFloat() / view.height
+                        }
+                    }
                     playerViewRef = this
                     sidecarController.bindSubtitleView(this.subtitleView)
                     subtitleView?.addOnLayoutChangeListener { view, _, _, _, _, _, _, _, _ ->
@@ -1498,7 +1505,12 @@ private fun ExoPlayerSurface(
             update = { playerView ->
                 playerView.player = exoPlayer
                 playerView.useController = useNativeController
-                playerView.resizeMode = resizeMode.toExoResizeMode()
+                playerView.resizeMode = resizeMode.toExoResizeModeFor(frameInterpolationEnabled)
+                com.nuvio.app.features.player.interpolation.InterpolationViewport.mode = when (resizeMode) {
+                    PlayerResizeMode.Fit -> 0
+                    PlayerResizeMode.Fill -> 1
+                    PlayerResizeMode.Zoom -> 2
+                }
                 playerViewRef = playerView
                 sidecarController.bindSubtitleView(playerView.subtitleView)
                 syncPlayerViewKeepScreenOn()
@@ -3094,6 +3106,13 @@ private fun PlaybackException.isDecoderFailure(): Boolean =
         PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
         PlaybackException.ERROR_CODE_DECODING_RESOURCES_RECLAIMED,
     )
+
+/**
+ * With frame interpolation the effect crops or stretches the frames itself (Media3 draws effect
+ * output into the player area keeping its shape), so the view just fills the player.
+ */
+private fun PlayerResizeMode.toExoResizeModeFor(frameInterpolationEnabled: Boolean): Int =
+    if (frameInterpolationEnabled) AspectRatioFrameLayout.RESIZE_MODE_FILL else toExoResizeMode()
 
 private fun PlayerResizeMode.toExoResizeMode(): Int =
     when (this) {

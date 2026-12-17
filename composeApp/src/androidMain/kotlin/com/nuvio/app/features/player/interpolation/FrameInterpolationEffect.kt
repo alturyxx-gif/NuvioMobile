@@ -20,6 +20,18 @@ import kotlin.math.roundToLong
 
 private const val TAG = "FrameInterpolation"
 
+/**
+ * How frames should fill the player, set by the player UI. With video effects, Media3 draws each
+ * frame into the player area keeping its shape, so the view's own zoom modes can't crop or
+ * stretch; the effect does it instead (the view is left on fill so the area is the whole player).
+ */
+internal object InterpolationViewport {
+    /** 0 = fit, 1 = stretch to the player, 2 = zoom (crop) to the player. */
+    @Volatile var mode = 0
+    /** Player area width / height; 0 until laid out. */
+    @Volatile var aspect = 0f
+}
+
 /** Live numbers for the playback stats overlay (Settings > Advanced > stats overlay). */
 internal object FrameInterpolationStats {
     @Volatile var active = false
@@ -112,6 +124,12 @@ internal class FrameInterpolationShaderProgram(
     /** Output frames handed downstream and not yet released; free ones are reused. */
     private val freeOutputs = ArrayDeque<Target>()
     private val usedOutputs = ArrayList<Target>()
+    /** Output frame size; differs from the video's for stretch/zoom. */
+    private var outWidth = 0
+    private var outHeight = 0
+    private val uvScale = floatArrayOf(1f, 1f)
+    private val uvOffset = floatArrayOf(0f, 0f)
+    private var identity = true
 
     /** Two real-frame slots: the newest frame (B) is written to [slot], the other holds A. */
     private val frames = arrayOfNulls<Target>(2)
@@ -155,6 +173,7 @@ internal class FrameInterpolationShaderProgram(
         readySignalled = false
         try {
             configure(inputTexture.width, inputTexture.height)
+            updateViewport()
             val b = frames[slot]!!
             run(COPY, b, mapOf("uSrc" to inputTexture.texId))
             buildPyramid(b, pyramids[slot]!!)
@@ -210,8 +229,10 @@ internal class FrameInterpolationShaderProgram(
                 // the nearer real frame moved by whole pixels, so grain and detail match the
                 // real frames and nothing pulses; the ghost guard covers wrong vectors.
                 run(WARP, out, mapOf("uA" to a.texId, "uB" to b.texId, "uField" to fields[0].texId),
-                    floats = mapOf("uT" to t, "uGuard" to 1f, "uCubic" to 0f, "uBlendK" to 100f, "uSnap" to 1f),
-                    vec2s = mapOf("uVecScale" to vecScale))
+                    floats = mapOf("uT" to t, "uGuard" to 1f, "uCubic" to 0f, "uBlendK" to 100f, "uSnap" to 1f,
+                        "uIdentity" to if (identity) 1f else 0f),
+                    vec2s = mapOf("uVecScale" to vecScale, "uOutSize" to floatArrayOf(outWidth.toFloat(), outHeight.toFloat()),
+                        "uUvScale" to uvScale, "uUvOffset" to uvOffset))
                 usedOutputs += out
                 FrameInterpolationStats.made++
                 outputListener.onOutputFrameAvailable(out.info, tUs)
@@ -226,7 +247,13 @@ internal class FrameInterpolationShaderProgram(
             Log.w(TAG, "no free output for a real frame at $timeUs")
             return
         }
-        run(COPY, out, mapOf("uSrc" to frame.texId))
+        if (identity) {
+            run(COPY, out, mapOf("uSrc" to frame.texId))
+        } else {
+            run(PLACE, out, mapOf("uSrc" to frame.texId),
+                vec2s = mapOf("uOutSize" to floatArrayOf(outWidth.toFloat(), outHeight.toFloat()),
+                    "uUvScale" to uvScale, "uUvOffset" to uvOffset))
+        }
         usedOutputs += out
         outputListener.onOutputFrameAvailable(out.info, timeUs)
     }
@@ -247,7 +274,8 @@ internal class FrameInterpolationShaderProgram(
     override fun releaseOutputFrame(outputTexture: GlTextureInfo) {
         val index = usedOutputs.indexOfFirst { it.texId == outputTexture.texId }
         if (index < 0) return
-        freeOutputs += usedOutputs.removeAt(index)
+        val released = usedOutputs.removeAt(index)
+        if (released.width == outWidth && released.height == outHeight) freeOutputs += released else released.delete()
         maybeSignalReady()
     }
 
@@ -259,7 +287,7 @@ internal class FrameInterpolationShaderProgram(
 
     override fun flush() {
         forgetPrevious()
-        freeOutputs += usedOutputs
+        usedOutputs.forEach { if (it.width == outWidth && it.height == outHeight) freeOutputs += it else it.delete() }
         usedOutputs.clear()
         readySignalled = false
         inputListener.onFlush()
@@ -291,13 +319,48 @@ internal class FrameInterpolationShaderProgram(
         triangle = 0
     }
 
+    /**
+     * Applies the player's zoom mode: output size and the output->source uv mapping. When the
+     * size changes, outputs of the old size are freed as they come back.
+     */
+    private fun updateViewport() {
+        val mode = InterpolationViewport.mode
+        val viewAspect = InterpolationViewport.aspect
+        val videoAspect = width.toFloat() / height
+        var w = width
+        var h = height
+        uvScale[0] = 1f; uvScale[1] = 1f; uvOffset[0] = 0f; uvOffset[1] = 0f
+        if (mode != 0 && viewAspect > 0f && kotlin.math.abs(viewAspect / videoAspect - 1f) > 0.01f) {
+            // Output in the player's shape at the video's width (even height for encoders).
+            h = ((width / viewAspect).toInt() / 2 * 2).coerceIn(16, 8192)
+            if (mode == 2) {
+                if (viewAspect > videoAspect) {
+                    val keep = videoAspect / viewAspect   // fraction of the height shown
+                    uvScale[1] = keep; uvOffset[1] = (1f - keep) / 2f
+                } else {
+                    val keep = viewAspect / videoAspect   // fraction of the width shown
+                    uvScale[0] = keep; uvOffset[0] = (1f - keep) / 2f
+                }
+            }
+        }
+        identity = w == width && h == height && uvScale[0] == 1f && uvScale[1] == 1f
+        if (w == outWidth && h == outHeight) return
+        freeOutputs.forEach(Target::delete)
+        freeOutputs.clear()
+        outWidth = w; outHeight = h
+        // Outputs still downstream keep their old size and are deleted when released.
+        repeat(outputsPerInput() + 1) { freeOutputs += Target.rgba(w, h, useHdr) }
+        Log.d(TAG, "output ${w}x$h (mode $mode, player aspect $viewAspect)")
+    }
+
     // ---- setup ----
 
     private fun configure(w: Int, h: Int) {
         if (w == width && h == height && frames[0] != null) return
         release()
         width = w; height = h
-        repeat(outputsPerInput() + 1) { freeOutputs += Target.rgba(w, h, useHdr) }
+        outWidth = 0; outHeight = 0
+        updateViewport()
         for (i in 0..1) { frames[i] = Target.rgba(w, h, useHdr); pyramids[i] = newPyramid() }
         slot = 0
         val levels = pyramids[0]!!.levels
@@ -449,6 +512,7 @@ internal class FrameInterpolationShaderProgram(
         const val JUMP_FACTOR = 3f
         const val JUMP_MIN_COST = 0.02f
         val COPY = FrameInterpolationShaders.COPY
+        val PLACE = FrameInterpolationShaders.PLACE
         val LUMA = FrameInterpolationShaders.LUMA
         val DOWN = FrameInterpolationShaders.DOWN
         val MATCH = FrameInterpolationShaders.MATCH

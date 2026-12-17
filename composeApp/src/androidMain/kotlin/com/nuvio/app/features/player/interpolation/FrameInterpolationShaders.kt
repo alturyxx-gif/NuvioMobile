@@ -23,6 +23,19 @@ uniform sampler2D uSrc;
 out vec4 o;
 void main() { o = texelFetch(uSrc, ivec2(gl_FragCoord.xy), 0); }"""
 
+    /**
+     * A real frame to an output, through the zoom-mode mapping: output pixel -> source uv =
+     * outUv * uUvScale + uUvOffset (crop for zoom, whole frame for stretch).
+     */
+    const val PLACE = """#version 300 es
+precision highp float;
+uniform sampler2D uSrc;
+uniform vec2 uOutSize;
+uniform vec2 uUvScale;
+uniform vec2 uUvOffset;
+out vec4 o;
+void main() { o = texture(uSrc, gl_FragCoord.xy / uOutSize * uUvScale + uUvOffset); }"""
+
     /** RGB -> luma at the destination size (half the frame for level 0). */
     const val LUMA = """#version 300 es
 precision highp float;
@@ -192,6 +205,10 @@ uniform float uGuard;     // 1 = ghost guard on
 uniform float uCubic;     // 1 = Catmull-Rom sampling (sharp), 0 = bilinear
 uniform float uBlendK;    // blend steepness: 1 = linear in time, 2 = lean on the nearer frame
 uniform float uSnap;      // 1 = move pixels by whole pixels only (keeps film grain intact)
+uniform float uIdentity;  // 1 = output is the source frame as is (fit); 0 = zoom/stretch mapping
+uniform vec2 uOutSize;
+uniform vec2 uUvScale;
+uniform vec2 uUvOffset;
 out vec4 o;
 uniform float uT;
 // Catmull-Rom (bicubic) sampling in 9 bilinear fetches. Bilinear sampling between pixels
@@ -221,18 +238,21 @@ vec4 sharpSample(sampler2D tex, vec2 uv, vec2 size) {
   return max(r, vec4(0.0));
 }
 void main() {
+  vec2 srcSize = vec2(textureSize(uA, 0));
+  // Source pixel this output pixel shows (the same pixel when the output is the frame as is).
+  vec2 P = uIdentity > 0.5 ? gl_FragCoord.xy : (gl_FragCoord.xy / uOutSize * uUvScale + uUvOffset) * srcSize;
   vec2 size = vec2(textureSize(uA, 0));
-  vec2 fieldUv = gl_FragCoord.xy / uVecScale / 8.0 / vec2(textureSize(uField, 0));
+  vec2 fieldUv = P / uVecScale / 8.0 / vec2(textureSize(uField, 0));
   vec2 v = texture(uField, fieldUv).rg * uVecScale;
-  vec2 uv = gl_FragCoord.xy / size;
+  vec2 uv = P / size;
   vec4 a;
   vec4 b;
   if (uSnap > 0.5) {
     // Whole-pixel moves copy pixels exactly, grain included; resampling between pixels
     // smooths grain, and smooth made frames between grainy real ones flicker.
     ivec2 m = textureSize(uA, 0) - 1;
-    a = texelFetch(uA, clamp(ivec2(floor(gl_FragCoord.xy - uT * v)), ivec2(0), m), 0);
-    b = texelFetch(uB, clamp(ivec2(floor(gl_FragCoord.xy + (1.0 - uT) * v)), ivec2(0), m), 0);
+    a = texelFetch(uA, clamp(ivec2(floor(P - uT * v)), ivec2(0), m), 0);
+    b = texelFetch(uB, clamp(ivec2(floor(P + (1.0 - uT) * v)), ivec2(0), m), 0);
   } else {
     a = sharpSample(uA, uv - uT * v / size, size);
     b = sharpSample(uB, uv + (1.0 - uT) * v / size, size);

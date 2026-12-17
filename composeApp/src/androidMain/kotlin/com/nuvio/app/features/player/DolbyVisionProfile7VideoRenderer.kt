@@ -5,7 +5,9 @@ import android.media.MediaFormat
 import androidx.annotation.OptIn
 import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.util.MediaFormatUtil
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.video.VideoSink
 import androidx.media3.decoder.DecoderInputBuffer
 import androidx.media3.exoplayer.mediacodec.MediaCodecAdapter
 import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
@@ -57,7 +59,12 @@ internal class DolbyVisionProfile7VideoRenderer(
         )
     }
 
+    /** The decoder's latest output format: its colour keys are right even when the file's are missing. */
+    private var decoderOutputFormat: MediaFormat? = null
+
     override fun onOutputFormatChanged(format: Format, mediaFormat: MediaFormat?) {
+        // Set before super: super hands the format to the video effects pipeline.
+        decoderOutputFormat = mediaFormat
         super.onOutputFormatChanged(format, mediaFormat)
         val output = mediaFormat ?: return
         monitor?.apply {
@@ -67,6 +74,29 @@ internal class DolbyVisionProfile7VideoRenderer(
             if (output.containsKey(MediaFormat.KEY_HDR10_PLUS_INFO)) hdr10Plus = true
         }
         DiagnosticsRecorder.log("video decoder output format: $output")
+    }
+
+    /**
+     * With video effects on (frame interpolation, libass effects mode), Media3 picks HDR or SDR
+     * output from the format's colour info. Remuxes often leave it empty, and Media3 then treats
+     * HDR as SDR: PQ/HLG video shown as SDR looks washed out. Fill it in from the decoder.
+     */
+    override fun changeVideoSinkInputStream(
+        videoSink: VideoSink,
+        inputType: Int,
+        format: Format,
+        firstFrameReleaseInstruction: Int,
+    ) {
+        val fixed = format.colorInfo?.takeIf { it.isDataSpaceValid }?.let { format } ?: run {
+            val decoderColor = decoderOutputFormat?.let { MediaFormatUtil.getColorInfo(it) }
+            if (decoderColor != null && decoderColor.isDataSpaceValid) {
+                DiagnosticsRecorder.log("video colour info missing in the file; using the decoder's: $decoderColor")
+                format.buildUpon().setColorInfo(decoderColor).build()
+            } else {
+                format
+            }
+        }
+        super.changeVideoSinkInputStream(videoSink, inputType, fixed, firstFrameReleaseInstruction)
     }
 
     override fun handleInputBufferSupplementalData(buffer: DecoderInputBuffer) {
