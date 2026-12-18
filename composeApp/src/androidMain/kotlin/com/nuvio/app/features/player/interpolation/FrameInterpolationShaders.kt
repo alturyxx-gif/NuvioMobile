@@ -76,17 +76,19 @@ uniform float uLambda;
 uniform float uSubpel;   // 1 on the finest level: refine to 1/4 pixel
 uniform sampler2D uTemporal;  // previous frame pair's finest field (same size as this one)
 uniform float uHasTemporal;   // 1 on the finest level when the previous pair is usable
+uniform sampler2D uState;     // previous pair's STATE (b = 1 if that pair was a cut)
 out vec4 o;
 vec2 levelSize;
 float cost(vec2 centre, vec2 v) {
+  // 32 samples in a checkerboard over a 12x12 window: half the work of all 64, same accuracy.
   float s = 0.0;
   for (int y = 0; y < 8; y++) {
-    for (int x = 0; x < 8; x++) {
+    for (int x = (y & 1); x < 8; x += 2) {
       vec2 q = centre + (vec2(float(x), float(y)) - 3.5) * 1.5;
       s += abs(texture(uA, (q - 0.5 * v) / levelSize).r - texture(uB, (q + 0.5 * v) / levelSize).r);
     }
   }
-  return s / 64.0;
+  return s / 32.0;
 }
 vec2 prevAt(vec2 block) {
   vec2 pb = (block + 0.5) * uPrevScale;
@@ -109,7 +111,7 @@ void main() {
     }
     float c0 = cost(centre, vec2(0.0)) + uLambda * length(pred);
     if (c0 < best) { best = c0; bestV = vec2(0.0); }
-    if (uHasTemporal > 0.5) {
+    if (uHasTemporal > 0.5 && texelFetch(uState, ivec2(0), 0).b < 0.5) {
       // Last pair's vectors here and around: motion is steady over time, and on repeating
       // patterns (bars, fences) several matches look alike; preferring last pair's choice
       // stops the picture from wobbling between them. A small bonus breaks near-ties.
@@ -180,18 +182,29 @@ void main() {
 }"""
 
     /**
-     * Mean matching cost of the finest field, written as 0..1 = cost * 4 into one RGBA8 pixel
-     * (always readable with glReadPixels). A high cost means a scene cut.
+     * Scene-cut decision on the GPU (no read-back, which would stall the pipeline): mean matching
+     * cost of the finest field, against an absolute threshold and the shot's running average.
+     * Output (1x1): r = running average, g = 1 when the average is set, b = 1 for a cut, a = cost.
      */
-    const val COST = """#version 300 es
+    const val STATE = """#version 300 es
 precision highp float;
 uniform sampler2D uField;
+uniform sampler2D uPrevState;
+uniform float uHasPrevState;
+uniform float uCutCost;
+uniform float uJumpFactor;
+uniform float uJumpMin;
 out vec4 o;
 void main() {
   ivec2 s = textureSize(uField, 0);
   float sum = 0.0;
   for (int y = 0; y < s.y; y++) for (int x = 0; x < s.x; x++) sum += texelFetch(uField, ivec2(x, y), 0).b;
-  o = vec4(clamp(sum / float(s.x * s.y) * 4.0, 0.0, 1.0), 0.0, 0.0, 1.0);
+  float c = sum / float(s.x * s.y);
+  vec4 p = texelFetch(uPrevState, ivec2(0), 0);
+  float avg = (uHasPrevState > 0.5 && p.g > 0.5) ? p.r : 0.0;
+  bool cut = c > uCutCost || (avg > 0.0 && c > uJumpMin && c > avg * uJumpFactor);
+  float next = cut ? avg : (avg == 0.0 ? c : avg * 0.8 + c * 0.2);
+  o = vec4(next, next > 0.0 ? 1.0 : 0.0, cut ? 1.0 : 0.0, c);
 }"""
 
     /** One output frame at time uT between A (0) and B (1). */
@@ -206,6 +219,7 @@ uniform float uCubic;     // 1 = Catmull-Rom sampling (sharp), 0 = bilinear
 uniform float uBlendK;    // blend steepness: 1 = linear in time, 2 = lean on the nearer frame
 uniform float uSnap;      // 1 = move pixels by whole pixels only (keeps film grain intact)
 uniform float uIdentity;  // 1 = output is the source frame as is (fit); 0 = zoom/stretch mapping
+uniform sampler2D uState; // this pair's STATE: b = 1 for a scene cut
 uniform vec2 uOutSize;
 uniform vec2 uUvScale;
 uniform vec2 uUvOffset;
@@ -245,6 +259,11 @@ void main() {
   vec2 fieldUv = P / uVecScale / 8.0 / vec2(textureSize(uField, 0));
   vec2 v = texture(uField, fieldUv).rg * uVecScale;
   vec2 uv = P / size;
+  if (texelFetch(uState, ivec2(0), 0).b > 0.5) {
+    // Scene cut: never blend two shots; show the nearer real frame.
+    o = uT < 0.5 ? texture(uA, uv) : texture(uB, uv);
+    return;
+  }
   vec4 a;
   vec4 b;
   if (uSnap > 0.5) {
@@ -266,13 +285,13 @@ void main() {
     // Ghost guard: where the two motion-compensated samples disagree, the vector is wrong
     // (fast limbs, things appearing from behind others) and a blend would show two faint
     // copies. Take the nearer real frame's pixel instead: a little local judder, no smear.
-    // Judged over a 3x3 neighbourhood so single noisy pixels don't flicker.
+    // Judged over 5 points (centre and a cross) so single noisy pixels don't flicker.
     float e = 0.0;
-    for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) {
-      vec2 d = vec2(float(dx), float(dy)) * 2.0 / size;
+    for (int k = 0; k < 5; k++) {
+      vec2 d = (k == 0 ? vec2(0.0) : (k == 1 ? vec2(2.0, 0.0) : (k == 2 ? vec2(-2.0, 0.0) : (k == 3 ? vec2(0.0, 2.0) : vec2(0.0, -2.0))))) / size;
       e += dot(abs(texture(uA, uv + d - uT * v / size).rgb - texture(uB, uv + d + (1.0 - uT) * v / size).rgb), vec3(0.3333));
     }
-    float w = smoothstep(0.06, 0.16, e / 9.0);
+    float w = smoothstep(0.06, 0.16, e / 5.0);
     vec4 near = uT < 0.5 ? texture(uA, uv) : texture(uB, uv);
     o = mix(o, near, w);
   }

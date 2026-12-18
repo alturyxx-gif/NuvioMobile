@@ -38,19 +38,20 @@ internal object FrameInterpolationStats {
     @Volatile var targetFps = 0f
     @Volatile var pairs = 0L
     @Volatile var made = 0L
-    @Volatile var cuts = 0L
+    /** Whether frames reach the effect as HDR (false = Media3 tone-mapped to SDR before it). */
+    @Volatile var hdr = false
     @Volatile var skipped = 0L
     /** GPU+CPU time to estimate motion for one pair, smoothed, in ms (sampled every 24 pairs). */
     @Volatile var motionMs = 0f
     @Volatile var motionSize = ""
 
     fun reset(target: Float) {
-        active = true; targetFps = target; pairs = 0; made = 0; cuts = 0; skipped = 0; motionMs = 0f; motionSize = ""
+        active = true; targetFps = target; pairs = 0; made = 0; skipped = 0; motionMs = 0f; motionSize = ""
     }
 
     fun summary(): String =
-        "→ %.0f fps · made %d · pairs %d · cuts %d · skipped %d · motion %.1f ms @ %s"
-            .format(targetFps, made, pairs, cuts, skipped, motionMs, motionSize)
+        "→ %.0f fps · %s · made %d · pairs %d · skipped %d · motion %.1f ms @ %s"
+            .format(targetFps, if (hdr) "HDR" else "SDR", made, pairs, skipped, motionMs, motionSize)
 }
 
 /**
@@ -140,7 +141,10 @@ internal class FrameInterpolationShaderProgram(
     private var previousTimeUs = Long.MIN_VALUE
     private val fields = ArrayList<Target>()
     private val fieldScratch = ArrayList<Target>()
-    private var costTarget: Target? = null
+    /** Scene-cut state ping-pong (1x1, see STATE): stateTargets[stateIndex] is the latest. */
+    private val stateTargets = arrayOfNulls<Target>(2)
+    private var stateIndex = 0
+    private var hasState = false
     /** Stand-in "coarser field" for the coarsest level (never the texture being drawn to). */
     private var zeroField: Target? = null
 
@@ -148,9 +152,6 @@ internal class FrameInterpolationShaderProgram(
     private var readySignalled = false
     /** Real frame interval seen most recently, to spot gaps and frame rates near the target. */
     private var frameIntervalUs = 0L
-    private var lastCutLog = 0L
-    /** Running average of recent pairs' matching cost; a sudden jump also means a cut. */
-    private var averageCost = 0f
     /** fields[0] holds the previous pair's motion and can seed this pair's search. */
     private var temporalValid = false
 
@@ -204,18 +205,21 @@ internal class FrameInterpolationShaderProgram(
         // No interpolation when the video is already near the target rate, or across a gap
         // (dropped frames, a stream switch) that is far longer than the usual frame interval.
         if (gapUs <= outIntervalUs * 1.25 || gapUs > frameIntervalUs * 2.5 || gapUs > 200_000) return
-        val timed = FrameInterpolationStats.pairs % 24 == 0L
+        // Nothing here waits for the GPU: the scene-cut decision stays on the GPU (STATE) and the
+        // warp reads it. Every 240 pairs (~10 s) the GPU is drained once to time the motion step.
+        val timed = FrameInterpolationStats.pairs % 240 == 0L
+        if (timed) GLES20.glFinish()
         val startNs = if (timed) System.nanoTime() else 0L
         estimateMotion(pa, pb)
-        val cut = isSceneCut()  // reads a pixel back, so the timing below includes the GPU work
+        updateCutState()
         if (timed) {
+            GLES20.glFinish()
             val ms = (System.nanoTime() - startNs) / 1e6f
-            FrameInterpolationStats.motionMs = if (FrameInterpolationStats.motionMs == 0f) ms else FrameInterpolationStats.motionMs * 0.7f + ms * 0.3f
+            FrameInterpolationStats.motionMs = if (FrameInterpolationStats.motionMs == 0f) ms else FrameInterpolationStats.motionMs * 0.5f + ms * 0.5f
             FrameInterpolationStats.motionSize = "${pa.levels[0].width}x${pa.levels[0].height}"
         }
         FrameInterpolationStats.pairs++
-        temporalValid = !cut
-        if (cut) { FrameInterpolationStats.cuts++; return }
+        temporalValid = true  // the MATCH shader skips last pair's vectors itself after a cut
         val vecScale = floatArrayOf(width.toFloat() / pa.levels[0].width, height.toFloat() / pa.levels[0].height)
         var k = ceil((aUs + 1).toDouble() / outIntervalUs).toLong()
         while (true) {
@@ -228,7 +232,8 @@ internal class FrameInterpolationShaderProgram(
                 // Tuned on real film (docs/frame-interpolation.md): each made frame comes from
                 // the nearer real frame moved by whole pixels, so grain and detail match the
                 // real frames and nothing pulses; the ghost guard covers wrong vectors.
-                run(WARP, out, mapOf("uA" to a.texId, "uB" to b.texId, "uField" to fields[0].texId),
+                run(WARP, out, mapOf("uA" to a.texId, "uB" to b.texId, "uField" to fields[0].texId,
+                    "uState" to stateTargets[stateIndex]!!.texId),
                     floats = mapOf("uT" to t, "uGuard" to 1f, "uCubic" to 0f, "uBlendK" to 100f, "uSnap" to 1f,
                         "uIdentity" to if (identity) 1f else 0f),
                     vec2s = mapOf("uVecScale" to vecScale, "uOutSize" to floatArrayOf(outWidth.toFloat(), outHeight.toFloat()),
@@ -299,15 +304,15 @@ internal class FrameInterpolationShaderProgram(
         hasPrevious = false
         previousTimeUs = Long.MIN_VALUE
         frameIntervalUs = 0L
-        averageCost = 0f
+        hasState = false
     }
 
     override fun release() {
         FrameInterpolationStats.active = false
         (freeOutputs + usedOutputs).forEach(Target::delete)
         freeOutputs.clear(); usedOutputs.clear()
-        (frames.filterNotNull() + listOfNotNull(costTarget, zeroField)).forEach(Target::delete)
-        frames.fill(null); costTarget = null; zeroField = null
+        (frames.filterNotNull() + stateTargets.filterNotNull() + listOfNotNull(zeroField)).forEach(Target::delete)
+        frames.fill(null); stateTargets.fill(null); zeroField = null
         pyramids.filterNotNull().forEach(Pyramid::delete)
         pyramids.fill(null)
         forgetPrevious()
@@ -370,12 +375,14 @@ internal class FrameInterpolationShaderProgram(
             fields += Target.field(fw, fh)
             fieldScratch += Target.field(fw, fh)
         }
-        costTarget = Target.create(1, 1, GLES30.GL_RGBA8, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE)
+        for (i in 0..1) stateTargets[i] = Target.field(1, 1)
+        hasState = false
         zeroField = Target.field(1, 1).also {
             GlUtil.focusFramebufferUsingCurrentContext(it.fboId, 1, 1)
             GlUtil.clearFocusedBuffers()
         }
         FrameInterpolationStats.reset(targetFps)
+        FrameInterpolationStats.hdr = useHdr
         Log.d(TAG, "configured ${w}x$h hdr=$useHdr target=${targetFps}fps levels=${levels.size}")
     }
 
@@ -411,6 +418,8 @@ internal class FrameInterpolationShaderProgram(
                 "uA" to a[l].texId, "uB" to b[l].texId, "uPrev" to (prev ?: zeroField!!).texId,
                 // fields[0] is still the previous pair's result here (MEDIAN overwrites it below).
                 "uTemporal" to (if (useTemporal) fields[0] else zeroField!!).texId,
+                // Last pair's cut state: after a cut its vectors are not offered.
+                "uState" to (if (hasState) stateTargets[stateIndex]!! else zeroField!!).texId,
             )
             run(MATCH, raw, textures,
                 floats = mapOf(
@@ -423,23 +432,15 @@ internal class FrameInterpolationShaderProgram(
         }
     }
 
-    private val pixel = ByteBuffer.allocateDirect(4).order(ByteOrder.nativeOrder())
-
-    private fun isSceneCut(): Boolean {
-        val target = costTarget ?: return false
-        run(COST, target, mapOf("uField" to fields[0].texId))
-        pixel.clear()
-        GLES20.glReadPixels(0, 0, 1, 1, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, pixel)
-        val cost = (pixel.get(0).toInt() and 0xff) / 255f / 4f
-        // Absolute threshold, or a jump far above this shot's usual cost (dark scenes cut
-        // between similar-looking shots with a low absolute cost).
-        val cut = cost > CUT_COST || (averageCost > 0f && cost > JUMP_MIN_COST && cost > averageCost * JUMP_FACTOR)
-        if (!cut) averageCost = if (averageCost == 0f) cost else averageCost * 0.8f + cost * 0.2f
-        if (cut && System.currentTimeMillis() - lastCutLog > 2000) {
-            lastCutLog = System.currentTimeMillis()
-            Log.d(TAG, "scene cut (cost $cost): repeating instead of interpolating")
-        }
-        return cut
+    /** Runs STATE: this pair's cut decision and the running average, written for the warp. */
+    private fun updateCutState() {
+        val prev = if (hasState) stateTargets[stateIndex] else null
+        val next = 1 - stateIndex
+        run(STATE, stateTargets[next]!!, mapOf("uField" to fields[0].texId, "uPrevState" to (prev ?: zeroField!!).texId),
+            floats = mapOf("uHasPrevState" to if (prev != null) 1f else 0f, "uCutCost" to CUT_COST,
+                "uJumpFactor" to JUMP_FACTOR, "uJumpMin" to JUMP_MIN_COST))
+        stateIndex = next
+        hasState = true
     }
 
     // ---- drawing ----
@@ -517,7 +518,7 @@ internal class FrameInterpolationShaderProgram(
         val DOWN = FrameInterpolationShaders.DOWN
         val MATCH = FrameInterpolationShaders.MATCH
         val MEDIAN = FrameInterpolationShaders.MEDIAN
-        val COST = FrameInterpolationShaders.COST
+        val STATE = FrameInterpolationShaders.STATE
         val WARP = FrameInterpolationShaders.WARP
     }
 }

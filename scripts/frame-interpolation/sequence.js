@@ -11,7 +11,7 @@ const fs = require('fs'); const path = require('path');
   await page.goto('file://' + path.join(__dirname, (process.env.PAGE || 'page_kt') + '.html'));
   const costsFile = path.join(src, '..', 'costs.json');
   const cutAt = !process.env.NOCUTS && fs.existsSync(costsFile) ? Object.fromEntries(JSON.parse(fs.readFileSync(costsFile)).map(o => [o.i, o.cut])) : {};
-  await page.evaluate(([g, s, c, k, tm, process_snap]) => { window.GUARD = g; window.SUBPEL = s; window.CUBIC = c; window.BLENDK = k; window.TEMPORAL = +(tm); window.SNAP = +(process_snap); }, [+(process.env.GUARD ?? 1), +(process.env.SUBPEL ?? 1), +(process.env.CUBIC ?? 0), +(process.env.BLENDK ?? 100), +(process.env.TEMPORAL ?? 1), +(process.env.SNAP ?? 1)]);
+  await page.evaluate(([g, s, c, k, tm, process_snap, dv]) => { window.GUARD = g; window.SUBPEL = s; window.CUBIC = c; window.BLENDK = k; window.TEMPORAL = +(tm); window.SNAP = +(process_snap); window.DIV = +(dv); }, [+(process.env.GUARD ?? 1), +(process.env.SUBPEL ?? 1), +(process.env.CUBIC ?? 0), +(process.env.BLENDK ?? 100), +(process.env.TEMPORAL ?? 1), +(process.env.SNAP ?? 1), +(process.env.DIV ?? 0)]);
   const total = Math.floor((files.length - 1) * outFps / srcFps);
   let cuts = 0;
   for (let n = 0; n <= total; n++) {

@@ -332,15 +332,33 @@ private fun ExoPlayerSurface(
     var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
     var videoAspectRatio by remember(playerSourceKey) { mutableStateOf(0f) }
     var videoFrameRate by remember(playerSourceKey) { mutableStateOf<Float?>(null) }
+    // HDR through video effects needs a GL path this phone may lack (Media3 would tone-map to
+    // SDR); then interpolation is switched off for this video so HDR stays HDR.
+    var interpolationBlockedForHdr by remember(playerSourceKey) { mutableStateOf(false) }
+    val interpolationActive = frameInterpolationEnabled && !interpolationBlockedForHdr
+    var videoIsHdr by remember(playerSourceKey) { mutableStateOf(false) }
+    val latestInterpolationActive = rememberUpdatedState(interpolationActive)
     val playerActivity = remember(context) { context.findActivity() }
+    // Effects draw the video through GL, so ask the window for HDR explicitly; a plain decoder
+    // surface triggers the screen's HDR mode by itself.
+    DisposableEffect(playerActivity, interpolationActive, videoIsHdr) {
+        val window = playerActivity?.window
+        val previous = window?.colorMode
+        if (window != null && interpolationActive && videoIsHdr && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            window.colorMode = android.content.pm.ActivityInfo.COLOR_MODE_HDR
+        }
+        onDispose {
+            if (window != null && previous != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) window.colorMode = previous
+        }
+    }
     // Frame interpolation makes 24 fps into this rate; fixed per player so the effect is stable.
     val interpolationTargetFps = remember(playerActivity) { interpolationTargetFps(playerActivity) }
-    val interpolating = frameInterpolationEnabled && (videoFrameRate ?: 24f) < interpolationTargetFps / 1.25f
+    val interpolating = interpolationActive && (videoFrameRate ?: 24f) < interpolationTargetFps / 1.25f
     // Smooth motion: run the screen at a multiple of the video's frame rate (or of the
     // interpolated rate when frame interpolation is making new frames).
     MatchDisplayRate(
         activity = playerActivity,
-        enabled = smoothMotionEnabled || frameInterpolationEnabled,
+        enabled = smoothMotionEnabled || interpolationActive,
         videoFps = if (interpolating) interpolationTargetFps else videoFrameRate,
     )
     val latestVideoAspectRatio = rememberUpdatedState(videoAspectRatio)
@@ -498,16 +516,16 @@ private fun ExoPlayerSurface(
         playerSettings.backBufferDurationMs,
         playerSettings.targetBufferSizeMb,
         videoEffectsNeeded,
-        frameInterpolationEnabled,
+        interpolationActive,
     ) {
         // Frame interpolation runs in ExoPlayer's GL effects pipeline (no tunneling there).
         val interpolationEffects: List<androidx.media3.common.Effect> =
-            if (frameInterpolationEnabled) {
+            if (interpolationActive) {
                 listOf(com.nuvio.app.features.player.interpolation.FrameInterpolationEffect(interpolationTargetFps))
             } else {
                 emptyList()
             }
-        val tunneling = playerSettings.tunnelingEnabled && !frameInterpolationEnabled
+        val tunneling = playerSettings.tunnelingEnabled && !interpolationActive
         applyExoPlayerNativeMemory(playerSettings.exoNativeMemoryEnabled)
         // Bluetooth headphones and speakers are stereo: decode audio with FFmpeg and mix surround
         // down to a clean 2.0, so dialogue keeps its level against music and effects.
@@ -972,6 +990,19 @@ private fun ExoPlayerSurface(
             override fun onVideoSizeChanged(videoSize: VideoSize) {
                 latestOnSnapshot.value(exoPlayer.snapshot().withFractionResumeHold(fractionResume))
                 exoPlayer.videoFormat?.frameRate?.takeIf { it > 0f }?.let { videoFrameRate = it }
+                val format = exoPlayer.videoFormat
+                val transfer = format?.colorInfo?.colorTransfer
+                val hdr = transfer == C.COLOR_TRANSFER_ST2084 || transfer == C.COLOR_TRANSFER_HLG ||
+                    format?.sampleMimeType == MimeTypes.VIDEO_DOLBY_VISION ||
+                    videoPipelineMonitor.outputTransfer.let {
+                        it == android.media.MediaFormat.COLOR_TRANSFER_ST2084 || it == android.media.MediaFormat.COLOR_TRANSFER_HLG
+                    }
+                videoIsHdr = hdr
+                if (hdr && latestInterpolationActive.value && !hdrThroughEffectsSupported(transfer ?: C.COLOR_TRANSFER_ST2084)) {
+                    Log.w(TAG, "frame interpolation off for this video: no HDR output through GL effects on this device")
+                    fallbackStartPositionMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+                    interpolationBlockedForHdr = true
+                }
                 if (videoSize.width > 0 && videoSize.height > 0) {
                     videoAspectRatio = videoSize.width.toFloat() / videoSize.height.toFloat()
                 }
@@ -1471,7 +1502,7 @@ private fun ExoPlayerSurface(
                     layoutParams = android.view.ViewGroup.LayoutParams(MATCH_PARENT, MATCH_PARENT)
                     player = exoPlayer
                     keepScreenOn = exoPlayer.shouldKeepPlayerScreenOn()
-                    this.resizeMode = resizeMode.toExoResizeModeFor(frameInterpolationEnabled)
+                    this.resizeMode = resizeMode.toExoResizeModeFor(interpolationActive)
                     setShutterBackgroundColor(android.graphics.Color.BLACK)
                     // Frame interpolation applies the zoom mode itself and needs the player's shape.
                     addOnLayoutChangeListener { view, _, _, _, _, _, _, _, _ ->
@@ -1495,7 +1526,7 @@ private fun ExoPlayerSurface(
                         player = exoPlayer,
                         enabled = useLibass,
                         renderMode = libassRenderMode,
-                        tunnelingEnabled = playerSettings.tunnelingEnabled && !frameInterpolationEnabled,
+                        tunnelingEnabled = playerSettings.tunnelingEnabled && !interpolationActive,
                     )
                     if (subtitleStyleGuard.shouldApply(this, currentSubtitleStyle, pipVideoHeightPx)) {
                         applySubtitleStyle(currentSubtitleStyle, pipVideoHeightPx)
@@ -1505,7 +1536,7 @@ private fun ExoPlayerSurface(
             update = { playerView ->
                 playerView.player = exoPlayer
                 playerView.useController = useNativeController
-                playerView.resizeMode = resizeMode.toExoResizeModeFor(frameInterpolationEnabled)
+                playerView.resizeMode = resizeMode.toExoResizeModeFor(interpolationActive)
                 com.nuvio.app.features.player.interpolation.InterpolationViewport.mode = when (resizeMode) {
                     PlayerResizeMode.Fit -> 0
                     PlayerResizeMode.Fill -> 1
@@ -1518,7 +1549,7 @@ private fun ExoPlayerSurface(
                     player = exoPlayer,
                     enabled = useLibass,
                     renderMode = libassRenderMode,
-                    tunnelingEnabled = playerSettings.tunnelingEnabled && !frameInterpolationEnabled,
+                    tunnelingEnabled = playerSettings.tunnelingEnabled && !interpolationActive,
                 )
                 if (subtitleStyleGuard.shouldApply(playerView, currentSubtitleStyle, pipVideoHeightPx)) {
                     playerView.applySubtitleStyle(currentSubtitleStyle, pipVideoHeightPx)
@@ -3106,6 +3137,10 @@ private fun PlaybackException.isDecoderFailure(): Boolean =
         PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
         PlaybackException.ERROR_CODE_DECODING_RESOURCES_RECLAIMED,
     )
+
+/** Whether Media3 can output this HDR transfer from its GL effects pipeline (else it tone-maps). */
+private fun hdrThroughEffectsSupported(transfer: Int): Boolean =
+    runCatching { androidx.media3.common.util.GlUtil.isColorTransferSupported(transfer) }.getOrDefault(false)
 
 /**
  * With frame interpolation the effect crops or stretches the frames itself (Media3 draws effect
